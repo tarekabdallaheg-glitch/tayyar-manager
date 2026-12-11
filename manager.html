@@ -3062,7 +3062,21 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
      body highlight exist ONLY on the dispatcher. The fleet manager
      gets a quiet feed-status chip in his header (شغالة/واقفة — no
      banner, no sound, no manual-entry text). The rider gets no feed
-     banner at all. SOS + new/late card alerts stay on the manager.
+     banner at all.
+   - MANAGER CHANGE ALERTS (Tarek 2026-12-11: «مع كل حاجة تغيير»):
+     every important change reaches the fleet manager, grouped so a
+     busy minute is one clear alert, not a storm. RED = SOS, problem,
+     cancellation/return, late, long door wait (strong sound +
+     notification + vibration; SOS keeps repeating until cleared).
+     ORANGE = new order, rejected/expired offer, no-answer, urgent,
+     cooling, settlement due (clear sound + notification). NORMAL =
+     accepted / picked / on-the-way / delivered / rider in-out /
+     transfer (soft tone + toast, sound-throttled). A visible 🔔/🔇
+     header button mutes sound + vibration + external notifications;
+     the visual toast/badge/log always remain. In the manager APK a
+     native foreground service mirrors these levels as real phone
+     notifications while the app is backgrounded; the page itself is
+     the foreground surface.
    - LIVENESS (Tarek: «كدا التطبيق هيبقي ممل اوي»): alerts stay on the
      cards, but the board feels alive — fresh cards slide in, stage
      changes flash a warm sweep, deliveries flash success green, and
@@ -3097,6 +3111,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
     var IS_RIDER = PAGE === 'rider', IS_MGR = PAGE === 'manager';
     var IS_DISP = PAGE === 'dispatcher';
     if (IS_DISP && document.body && document.body.classList) document.body.classList.add('al-dispatcher');
+    if (IS_MGR && document.body && document.body.classList) document.body.classList.add('al-manager');
 
     /* ---------------- styles ---------------- */
     var style = document.createElement('style');
@@ -3115,6 +3130,12 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       /* transient single toast (replaces itself, never stacks) */
       '#alToast{position:fixed;bottom:14px;left:0;right:0;margin-left:auto;margin-right:auto;width:fit-content;max-width:calc(100% - 24px);box-sizing:border-box;z-index:9998;display:none;background:#263238;color:#ECEFF1;border:2px solid #78909C;border-radius:11px;padding:9px 16px;font-weight:700;font-size:14.5px;box-shadow:0 6px 20px rgba(0,0,0,.3)}' +
       '#alToast.show{display:block}' +
+      'body.al-manager #alToast{bottom:calc(82px + env(safe-area-inset-bottom));max-width:calc(100% - 20px);text-align:center;line-height:1.55}' +
+      '#alToast.al-red{background:#7F0000;border-color:#FF5252;color:#fff}' +
+      '#alToast.al-orange{background:#4E2600;border-color:#FB8C00;color:#FFE0B2}' +
+      '#alToast.al-normal{background:#102A43;border-color:#64B5F6;color:#E3F2FD}' +
+      '#mgrMuteBtn{min-width:52px;min-height:48px;border-radius:999px;border:2px solid #FB8C00;background:#2b1600;color:#FFD54F;font-size:21px;font-weight:900;cursor:pointer;padding:4px 10px;flex:none}' +
+      '#mgrMuteBtn.muted{border-color:#777;background:#222;color:#bbb}' +
       /* order-card alerts: the alert lives on the card */
       '.al-new{animation:alPulse 1.15s infinite;position:relative}' +
       '.al-late{box-shadow:inset 0 0 0 2.5px #E53935, 0 0 14px rgba(229,57,53,.35)!important}' +
@@ -3192,6 +3213,38 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       if (hdrEl && hdrEl.appendChild) hdrEl.appendChild(feedChip);
       else feedChip = null;
     }
+    var mgrMuteBtn = null;
+    function syncNativeMute() {
+      try {
+        if (window.TayyarBridge && typeof window.TayyarBridge.setAlertsMuted === 'function')
+          window.TayyarBridge.setAlertsMuted(localStorage.getItem('tayyar_mute') === '1');
+      } catch (e) {}
+    }
+    function renderMgrMute() {
+      if (!mgrMuteBtn) return;
+      var m = localStorage.getItem('tayyar_mute') === '1';
+      mgrMuteBtn.textContent = m ? '🔇' : '🔔';
+      mgrMuteBtn.classList.toggle('muted', m);
+      mgrMuteBtn.title = m ? 'تنبيهات المدير مكتومة — دوس للتشغيل' : 'تنبيهات المدير شغالة — دوس للكتم';
+      mgrMuteBtn.setAttribute('aria-label', mgrMuteBtn.title);
+    }
+    if (IS_MGR) {
+      mgrMuteBtn = document.createElement('button');
+      mgrMuteBtn.id = 'mgrMuteBtn';
+      mgrMuteBtn.type = 'button';
+      mgrMuteBtn.addEventListener('click', function () {
+        var next = localStorage.getItem('tayyar_mute') === '1' ? '0' : '1';
+        localStorage.setItem('tayyar_mute', next);
+        if (next === '1') { stopAlarm('newOrder'); stopAlarm('sos'); }
+        renderMgrMute(); syncNativeMute();
+        showToast(next === '1' ? '🔇 اتكتم صوت وإشعارات التنبيه — الشريط البصري لسه ظاهر' : '🔔 تنبيهات المدير اشتغلت', null, 'normal');
+      });
+      var hdrMute = null;
+      try { hdrMute = document.querySelector('header'); } catch (e) {}
+      if (hdrMute && hdrMute.appendChild) hdrMute.appendChild(mgrMuteBtn);
+      else mgrMuteBtn = null;
+      renderMgrMute(); syncNativeMute();
+    }
     function renderFeedChip(st) {
       if (!feedChip) return;
       if (mode(st) !== 'live') { feedChip.style.display = 'none'; feedChipState = null; return; }
@@ -3235,6 +3288,8 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       /* UX 7 YELLOW tone: two soft sine notes, played ONCE on a
          late/cooling transition — audible, never an alarm loop. */
       warn: function (t) { tone(660, t, 0.22, 'sine', 0.35); tone(550, t + 0.24, 0.3, 'sine', 0.35); },
+      mgrNormal: function (t) { tone(1046, t, 0.13, 'sine', 0.32); tone(1318, t + 0.14, 0.16, 'sine', 0.32); },
+      mgrUrgent: function (t) { [740, 988, 740].forEach(function (f, i) { tone(f, t + i * 0.2, 0.18, 'square', 0.52); }); },
       /* HUMAN_CHECK siren: a rising-then-falling wail — deliberately
          unlike newOrder (square beeps), sos (paired sawtooth) and feed
          (two low squares), so the crew knows THIS sound = portal
@@ -3251,12 +3306,21 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
     function stopAlarm(key) { if (alarms[key]) { clearInterval(alarms[key].timer); delete alarms[key]; } }
     function playOnce(pattern) { if (!muted() && ac()) PATTERNS[pattern](ctx.currentTime + 0.02); }
     function notify(title, body) {
+      if (muted()) return;
       try {
+        /* In the manager APK the native alert service posts the real
+           phone notification (including background); posting a second
+           WebView notification would duplicate it. */
+        if (IS_MGR && window.TayyarBridge && typeof window.TayyarBridge.setAlertsMuted === 'function') return;
         if ('Notification' in window) {
           if (Notification.permission === 'granted') new Notification(title, { body: body });
           else if (Notification.permission === 'default') Notification.requestPermission();
         }
       } catch (e) {}
+    }
+    function vibrateMgr(level) {
+      if (!IS_MGR || muted() || !navigator.vibrate) return;
+      try { navigator.vibrate(level === 'red' ? [220, 90, 220] : level === 'orange' ? [160, 70, 160] : 70); } catch (e) {}
     }
 
     /* ---------------- helpers ---------------- */
@@ -3289,12 +3353,54 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       if (alertLog.length > 60) alertLog.splice(0, alertLog.length - 60);
     }
     var toastTimer = null;
-    function showToast(text, pattern) {
+    function showToast(text, pattern, level) {
       toast.textContent = text;
-      toast.classList.add('show');
+      toast.className = 'show' + (level ? ' al-' + level : '');
+      toast.id = 'alToast';
       if (pattern) playOnce(pattern);
       if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 5500);
+      toastTimer = setTimeout(function () { toast.classList.remove('show'); }, level === 'red' ? 9000 : 6500);
+    }
+
+    /* Manager change-alert centre: collect every change observed in a
+       poll (and near-simultaneous polls), dedupe repeats, then present
+       ONE grouped toast + at most one sound/notification. Sound is
+       throttled for orange/normal trickles; red always sounds. */
+    var mgrQueue = [], mgrFlushTimer = null, mgrSeenEvents = {};
+    var mgrLastSoundAt = { red: 0, orange: 0, normal: 0 };
+    var mgrEventHistory = [];
+    window.TayyarManagerEvents = mgrEventHistory;
+    var MGR_RANK = { red: 3, orange: 2, normal: 1 };
+    function mgrEvent(level, key, text, pattern) {
+      if (!IS_MGR || !text) return;
+      var now = Date.now();
+      if (key && mgrSeenEvents[key] && now - mgrSeenEvents[key] < 10 * 60000) return;
+      if (key) mgrSeenEvents[key] = now;
+      Object.keys(mgrSeenEvents).forEach(function (k) { if (now - mgrSeenEvents[k] > 30 * 60000) delete mgrSeenEvents[k]; });
+      var ev = { level: level, key: key || '', text: text, pattern: pattern || null, at: now };
+      mgrQueue.push(ev);
+      mgrEventHistory.push(ev);
+      if (mgrEventHistory.length > 80) mgrEventHistory.splice(0, mgrEventHistory.length - 80);
+      logAlert(level, text);
+      if (mgrFlushTimer) clearTimeout(mgrFlushTimer);
+      mgrFlushTimer = setTimeout(flushMgrEvents, level === 'red' ? 250 : 900);
+    }
+    function flushMgrEvents() {
+      mgrFlushTimer = null;
+      if (!mgrQueue.length) return;
+      var events = mgrQueue.slice(); mgrQueue = [];
+      events.sort(function (a, b) { return MGR_RANK[b.level] - MGR_RANK[a.level]; });
+      var top = events[0], now = Date.now();
+      var shown = events.slice(0, 3).map(function (e) { return e.text; });
+      var text = shown.join('  •  ') + (events.length > 3 ? '  •  و' + (events.length - 3) + ' تغيير تاني' : '');
+      var pattern = top.pattern || (top.level === 'red' ? 'mgrUrgent' : top.level === 'orange' ? 'newOrder' : 'mgrNormal');
+      var minGap = top.level === 'red' ? 0 : top.level === 'orange' ? 10000 : 15000;
+      if (now - (mgrLastSoundAt[top.level] || 0) < minGap) pattern = null;
+      else mgrLastSoundAt[top.level] = now;
+      showToast(text, pattern, top.level);
+      vibrateMgr(top.level);
+      if (top.level !== 'normal')
+        notify(top.level === 'red' ? '🔴 تنبيه مهم — طيار كانساس' : '🟠 تغيير مهم — طيار كانساس', text);
     }
 
     /* ---------------- watching state ---------------- */
@@ -3306,6 +3412,14 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
     var dismissed = {};      // strip EPISODE key -> true once «فهمت» was pressed for that episode
     var feedSoundMuted = false, feedNotified = false, sosNotifiedIds = {};
     var pendingSettle = null; // {key, text}
+    var mgrFreshSince = {}, mgrFreshReminderAt = 0, mgrDoorAlerted = {};
+    function orderSnap(o) {
+      return { status: o.status, assigned: o.assigned_rider_id || null,
+        offered: o.offered_rider_id || null,
+        problems: Array.isArray(o.problem_reports) ? o.problem_reports.length : 0,
+        door: o.door_wait_since || null, noAnswer: o.no_answer_count || 0,
+        urgent: !!o.urgent };
+    }
     var peakSoundedKey = null;
     var stripItem = null;     // currently displayed strip item {key, level, html, btnLabel, act, blink}
     /* Episode counters: a warning's dismissal lasts for the rest of the
@@ -3625,7 +3739,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           seenNew[o.id] = true;
           if (isLateO(o, st)) latePrev[o.id] = true;
           if (isCoolingO(o, st)) coolPrev[o.id] = true;
-          prevOrders[o.id] = { status: o.status };
+          prevOrders[o.id] = orderSnap(o);
         });
         st.riders.forEach(function (r) { prevRiders[r.id] = { is_online: r.is_online }; });
         prevSettings = { intake_paused: st.settings.intake_paused };
@@ -3656,10 +3770,18 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           flashes.push({ id: o.id, cls: o.status === 'delivered' ? 'al-done' : 'al-stage', ms: o.status === 'delivered' ? 1600 : 1000 });
         }
         if (!before && !IS_RIDER) {
-          /* genuinely new order observed while running */
-          if (o.status === 'new' || o.status === 'offered') {
-            notify('أوردر جديد — طيار كانساس', orderDisplayCode(o) + ' ' + (o.customer_name || ''));
-          } else { seenNew[o.id] = true; }
+          /* Genuinely new order observed while running. Old rows that
+             merely enter the loaded window stay silent. */
+          var freshRow = !o.created_at || (Date.now() - o.created_at < 45 * 60000);
+          if (freshRow && (o.status === 'new' || o.status === 'offered')) {
+            if (IS_MGR && soundOK(st)) mgrEvent('orange', 'new:' + o.id,
+              '🔔 أوردر جديد ' + orderDisplayCode(o) + (o.zone_name ? ' — ' + o.zone_name : ''), 'newOrder');
+            else notify('أوردر جديد — طيار كانساس', orderDisplayCode(o) + (o.zone_name ? ' — ' + o.zone_name : ''));
+          } else {
+            seenNew[o.id] = true;
+            if (IS_MGR && freshRow && soundOK(st) && o.status === 'accepted')
+              mgrEvent('orange', 'newacc:' + o.id, '🔔 أوردر جديد واتقبل ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'newOrder');
+          }
         }
         if (before && before.status !== o.status && soundOK(st)) {
           if (!IS_RIDER && PAGE === 'dispatcher') {
@@ -3668,7 +3790,44 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
             else if (o.status === 'picked') showToast('📦 المندوب استلم ' + orderDisplayCode(o));
             else if (o.status === 'delivered') showToast('✅ اتسلم ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'info');
           }
-          if (IS_MGR && o.status === 'delivered') showToast('✅ اتسلم ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'info');
+          if (IS_MGR) {
+            var code = orderDisplayCode(o), who = riderName(st, o.assigned_rider_id || o.offered_rider_id || before.assigned || before.offered);
+            if (o.status === 'accepted') mgrEvent('normal', 'acc:' + o.id + ':' + (o.accepted_at || ''), '✔ اتقبل ' + code + ' — ' + who, 'mgrNormal');
+            else if (before.status === 'offered' && o.status === 'new') mgrEvent('orange', 'rej:' + o.id + ':' + Date.now(), '↩ العرض اترفض/انتهى ' + code + ' — بيدور على مندوب تاني', 'reject');
+            else if (o.status === 'offered') mgrEvent('normal', 'off:' + o.id + ':' + (o.offered_rider_id || ''), '📨 اتعرض ' + code + ' على ' + who, 'mgrNormal');
+            else if (o.status === 'picked') { mgrEvent('normal', 'pick:' + o.id + ':' + (o.picked_at || ''), '📦 استلم ' + code + ' — ' + who, 'mgrNormal'); o._mgrPickedEventAt = Date.now(); }
+            else if (o.status === 'on_the_way') {
+              /* Rider 2.0 one-tap pickup emits picked -> on_the_way as
+                 one human action; do not double-alert seconds apart. */
+              if (!(before.status === 'picked' && o._mgrPickedEventAt && Date.now() - o._mgrPickedEventAt < 20000))
+                mgrEvent('normal', 'way:' + o.id + ':' + (o.picked_at || ''), '🛵 طلع للتوصيل ' + code + ' — ' + who, 'mgrNormal');
+            }
+            else if (o.status === 'delivered') mgrEvent('normal', 'del:' + o.id + ':' + (o.delivered_at || ''), '✅ اتسلم ' + code + ' — ' + who, 'info');
+            else if (o.status === 'cancelled') mgrEvent('red', 'can:' + o.id, '🚫 اتلغى ' + code + (o.cancel_reason ? ' — ' + o.cancel_reason : ''), 'mgrUrgent');
+            else if (o.status === 'returned') mgrEvent('red', 'ret:' + o.id + ':' + (o.returned_at || ''), '↩ رجع للفرع ' + code + ' — ' + who, 'mgrUrgent');
+            else if (o.status === 'new') mgrEvent('orange', 'backnew:' + o.id + ':' + Date.now(), '↩ رجع للطابور ' + code, 'reject');
+          }
+        }
+        if (IS_MGR && before && soundOK(st)) {
+          var mcode = orderDisplayCode(o);
+          if (before.status === o.status && before.assigned && o.assigned_rider_id && before.assigned !== o.assigned_rider_id)
+            mgrEvent('normal', 'transfer:' + o.id + ':' + o.assigned_rider_id, '🔁 اتنقل ' + mcode + ' إلى ' + riderName(st, o.assigned_rider_id), 'mgrNormal');
+          var probs = Array.isArray(o.problem_reports) ? o.problem_reports : [];
+          if (probs.length > (before.problems || 0)) {
+            var lp = probs[probs.length - 1] || {};
+            mgrEvent('red', 'prob:' + o.id + ':' + probs.length,
+              '🛠 مشكلة في ' + mcode + ' — ' + (lp.kind || 'مشكلة') + (lp.note ? ': ' + String(lp.note).slice(0, 70) : ''), 'mgrUrgent');
+          }
+          if ((o.no_answer_count || 0) > (before.noAnswer || 0))
+            mgrEvent('orange', 'noans:' + o.id + ':' + o.no_answer_count, '📵 العميل لا يرد ' + mcode, 'warn');
+          if (!before.urgent && o.urgent)
+            mgrEvent('orange', 'urgent:' + o.id, '⚡ بقى مستعجل ' + mcode, 'warn');
+          if (!before.door && o.door_wait_since)
+            mgrEvent('normal', 'door:' + o.id + ':' + o.door_wait_since, '🚪 وصل عند الباب ' + mcode + ' — ' + riderName(st, o.assigned_rider_id), 'mgrNormal');
+          if (o.door_wait_since && Date.now() - o.door_wait_since > 5 * 60000 && !mgrDoorAlerted[o.id + ':' + o.door_wait_since]) {
+            mgrDoorAlerted[o.id + ':' + o.door_wait_since] = true;
+            mgrEvent('red', 'doorwait:' + o.id + ':' + o.door_wait_since, '⏰ المندوب واقف عند الباب بقاله أكتر من ٥ دقائق ' + mcode, 'mgrUrgent');
+          }
         }
         if ((o.status === 'new' || o.status === 'offered') && !seenNew[o.id]) unseenFresh++;
         /* late transition -> one sound; the badge itself is derived.
@@ -3677,7 +3836,8 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         var late = isLateO(o, st);
         if (late && !latePrev[o.id]) {
           latePrev[o.id] = true;
-          if (!IS_RIDER && soundOK(st)) playOnce(IS_DISP ? 'warn' : 'late');
+          if (IS_MGR && soundOK(st)) mgrEvent('red', 'late:' + o.id, '⏰ أوردر متأخر ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'late');
+          else if (!IS_RIDER && soundOK(st)) playOnce(IS_DISP ? 'warn' : 'late');
           if (IS_DISP) logAlert('yellow', '⏰ أوردر متأخر ' + orderDisplayCode(o));
         }
         if (!late) delete latePrev[o.id];
@@ -3687,13 +3847,31 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           coolPrev[o.id] = true;
           if (IS_DISP && soundOK(st)) playOnce('warn');
           if (IS_DISP) logAlert('yellow', '🌡 أكل بيبرد عند الفرع ' + orderDisplayCode(o));
+          if (IS_MGR && soundOK(st)) mgrEvent('orange', 'cool:' + o.id, '🌡 الأكل بيبرد عند الفرع ' + orderDisplayCode(o), 'warn');
         }
         if (!cool) delete coolPrev[o.id];
       });
-      /* new-order alarm loop runs while any fresh order is unseen */
-      if (!IS_RIDER) {
+      /* Dispatcher: new-order alarm loop while fresh is unseen.
+         Manager: one clear alert per new order (above) + a grouped
+         reminder only if it is still waiting after 90s, at most every
+         3 minutes — clear without becoming a siren. */
+      if (IS_DISP) {
         if (unseenFresh > 0 && soundOK(st)) startAlarm('newOrder', 'newOrder', 4000);
         else stopAlarm('newOrder');
+      } else if (IS_MGR) {
+        stopAlarm('newOrder');
+        var nowMs = Date.now(), waiting = [];
+        st.orders.forEach(function (o) {
+          if ((o.status === 'new' || o.status === 'offered') && !seenNew[o.id]) {
+            if (!mgrFreshSince[o.id]) mgrFreshSince[o.id] = nowMs;
+            if (nowMs - mgrFreshSince[o.id] > 90000) waiting.push(o);
+          } else delete mgrFreshSince[o.id];
+        });
+        if (waiting.length && soundOK(st) && nowMs - mgrFreshReminderAt > 180000) {
+          mgrFreshReminderAt = nowMs;
+          mgrEvent('orange', 'freshremind:' + Math.floor(nowMs / 180000),
+            '🔔 لسه فيه ' + waiting.length + ' أوردر جديد مستني مندوب', 'newOrder');
+        }
       }
 
       /* ---- SOS sound (display + ack live on the pages' own banners).
@@ -3707,7 +3885,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           var alive = {};
           sosNow.forEach(function (e) {
             alive[e.rider_id] = true;
-            if (!sosNotifiedIds[e.rider_id]) { notify('🆘 استغاثة — طيار كانساس', riderName(st, e.rider_id)); sosNotifiedIds[e.rider_id] = true; logAlert('red', '🚨 استغاثة SOS من ' + riderName(st, e.rider_id)); }
+            if (!sosNotifiedIds[e.rider_id]) { notify('🆘 استغاثة — طيار كانساس', riderName(st, e.rider_id)); vibrateMgr('red'); sosNotifiedIds[e.rider_id] = true; logAlert('red', '🚨 استغاثة SOS من ' + riderName(st, e.rider_id)); if (IS_MGR) mgrEventHistory.push({level:'red',key:'sos:'+e.rider_id,text:'🆘 استغاثة من '+riderName(st,e.rider_id),pattern:'sos',at:Date.now()}); }
           });
           Object.keys(sosNotifiedIds).forEach(function (id) { if (!alive[id]) delete sosNotifiedIds[id]; });
         } else { stopAlarm('sos'); sosNotifiedIds = {}; }
@@ -3738,7 +3916,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           /* UX 7 SILENT level: dispatcher gets NO toast/sound for rider
              in/out — log entry only (⚙ panel). Manager unchanged. */
           if (IS_DISP) logAlert('silent', (r.is_online ? '🟢 دخل الشيفت: ' : '⚪ خرج من الشيفت: ') + r.name);
-          else showToast((r.is_online ? '🟢 دخل الشيفت: ' : '⚪ خرج من الشيفت: ') + r.name);
+          else if (IS_MGR) mgrEvent('normal', 'rider:' + r.id + ':' + r.is_online + ':' + Math.floor(Date.now()/60000), (r.is_online ? '🟢 دخل الشيفت: ' : '⚪ خرج من الشيفت: ') + r.name, 'mgrNormal');
         }
         if (!IS_RIDER && before && before.is_online && !r.is_online) {
           var held = (typeof Tayyar !== 'undefined' && Tayyar.cashHeld) ? Tayyar.cashHeld(r.id) : 0;
@@ -3748,6 +3926,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
               key: 'settle-' + r.id + '-' + (r.shift_ended_at || r.last_seen_at || Date.now()),
               text: '🧾 تسوية مستحقة — ' + r.name + ' أنهى شيفت بـ' + deliveredToday + ' أوردر وكاش باليد ' + Math.round(held) + ' ج.م. سوّي الحساب من جدول الإنتاجية'
             };
+            if (IS_MGR && soundOK(st)) mgrEvent('orange', pendingSettle.key, pendingSettle.text, 'warn');
           }
         }
         if (r.is_online && pendingSettle && pendingSettle.key.indexOf('settle-' + r.id + '-') === 0) pendingSettle = null;
@@ -3755,7 +3934,9 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
 
       /* ---- intake toggle toast ---- */
       if (prevSettings.intake_paused !== undefined && prevSettings.intake_paused !== st.settings.intake_paused && !IS_RIDER && soundOK(st)) {
-        showToast(st.settings.intake_paused ? '⏸ تم إيقاف استقبال الأوردرات' : '▶ تم استئناف استقبال الأوردرات');
+        if (IS_MGR) mgrEvent(st.settings.intake_paused ? 'orange' : 'normal', 'intake:' + st.settings.intake_paused + ':' + Math.floor(Date.now()/60000),
+          st.settings.intake_paused ? '⏸ الاستقبال اتوقف' : '▶ الاستقبال رجع يشتغل', st.settings.intake_paused ? 'warn' : 'mgrNormal');
+        else showToast(st.settings.intake_paused ? '⏸ تم إيقاف استقبال الأوردرات' : '▶ تم استئناف استقبال الأوردرات');
       }
 
       /* ---- strip (single, priority-ordered, self-clearing) ---- */
@@ -3771,7 +3952,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       flashes.forEach(function (f) { flashCard(f.id, f.cls, f.ms); });
       animateStats();
 
-      prevOrders = {}; st.orders.forEach(function (o) { prevOrders[o.id] = { status: o.status }; });
+      prevOrders = {}; st.orders.forEach(function (o) { prevOrders[o.id] = orderSnap(o); });
       prevRiders = {}; st.riders.forEach(function (r) { prevRiders[r.id] = { is_online: r.is_online }; });
       prevSettings = { intake_paused: st.settings.intake_paused };
     }
