@@ -954,7 +954,7 @@ const Tayyar = {
      live layer turns into a riders_app_settlements row. */
   settleRider(riderId, received, by) {
     const r = this.riderById(riderId); if (!r) return null;
-    const st = this.settlement(riderId);
+    const st = r.on_shift ? this.shiftSummary(riderId) : this.settlement(riderId);
     const debt = this.openingDebt(riderId);
     const expected = Math.round((this.cashHeld(riderId) + debt) * 100) / 100;
     const got = (received == null || received === '') ? expected : Math.max(0, Number(received) || 0);
@@ -975,14 +975,15 @@ const Tayyar = {
     const r = this.riderById(riderId); if (!r) return { ok: false, reason: 'no_rider' };
     const active = this.activeOrdersOf(riderId);
     if (active.length) return { ok: false, reason: 'active_orders', count: active.length };
-    const st = this.settlement(riderId);
+    const st = this.shiftSummary(riderId);
     const held = this.cashHeld(riderId) + this.openingDebt(riderId);
     const wantsSettle = settle === true || (settle && typeof settle === 'object');
     if (held > 0 && !wantsSettle) return { ok: false, reason: 'settlement_required', summary: { delivered: st.delivered, fees: st.fees, cash: held } };
-    if (held > 0 && wantsSettle) {
-      this.settleRider(riderId, (settle && typeof settle === 'object') ? settle.received : null, 'rider-shift-end');
-    }
-    r.on_shift = false; r.is_online = false; r.shift_ended_at = now(); r.last_seen_at = now();
+    /* Always record the settlement at shift end (even with no cash):
+       it advances the watermark and closes the shift's accounts. */
+    this.settleRider(riderId, (settle && typeof settle === 'object') ? settle.received : null, 'rider-shift-end');
+    r.on_shift = false; r.is_online = false; r.shift_ended_at = now();
+    r.shift_started_at = null; r.last_seen_at = now();
     this.save(); return { ok: true };
   },
   /* Settlement ADJUSTMENT (gap fix: disputes had no correction path) —
@@ -1058,6 +1059,21 @@ const Tayyar = {
     r.is_online = online && r.is_active;
     if (r.is_online && !r.online_since) r.online_since = now(); // session start (مدة الاتصال)
     r.last_seen_at = now(); this.save();
+  },
+  /* Current-shift counters (2026-12-11 fix): only orders delivered
+     inside the shift window count, so a new shift the same day starts
+     at zero. Cash = cash still held (after last settlement). */
+  shiftSummary(riderId) {
+    const r = this.riderById(riderId);
+    const from = (r && r.on_shift) ? r.shift_started_at : null;
+    const mine = from == null ? [] : this.state.orders.filter(o =>
+      o.assigned_rider_id === riderId && o.status === 'delivered' && (o.delivered_at || 0) >= from);
+    return {
+      delivered: mine.length,
+      fees: mine.reduce((s, o) => s + Number(o.fee_manual || 0), 0),
+      cash: this.cashHeld(riderId),
+      orders: mine.slice().sort((a, b) => (a.delivered_at || 0) - (b.delivered_at || 0)),
+    };
   },
   settlement(riderId) {
     const start = dayStartMs(); // open-day window, NOT calendar midnight
@@ -1229,6 +1245,7 @@ Tayyar.load();
     return {
       id: localId('order', o.id), _uuid: o.id,
       source: o.source || 'manual', external_code: o.external_code || '',
+      store_id: o.store_id || null, source_order_type: o.source_order_type || null,
       customer_name: o.customer_name || '', customer_phone: o.customer_phone || '',
       address_text: o.address_text || '', zone_name: o.zone_name || null,
       notes: o.notes || '', urgent: !!o.urgent, items: o.items || [],
@@ -1263,7 +1280,8 @@ Tayyar.load();
   function orderToDb(o) {
     return {
       source: o.source || 'manual', external_code: o.external_code || null,
-      store_id: o.source === 'talabat' ? '743016' : null,
+      store_id: o.source === 'talabat' ? '743016' : (o.source === 'tryorder' ? 'tryorder' : (o.store_id || null)),
+      source_order_type: o.source === 'tryorder' ? 'delivery' : (o.source_order_type || null),
       customer_name: o.customer_name || '', customer_phone: o.customer_phone || '',
       address_text: o.address_text || '', zone_name: o.zone_name || null,
       notes: o.notes || '', urgent: !!o.urgent, items: o.items || [],
@@ -1341,6 +1359,11 @@ Tayyar.load();
     try { fs = S.feed_status ? JSON.parse(S.feed_status) : null; } catch (e) {}
     settings.feed_status = fs;
     settings.feed_state = fs && fs.state ? fs.state : (fs && fs.ok ? 'OK' : 'NO_FEED');
+    var tfs = null;
+    try { tfs = S.tryorder_feed_status ? JSON.parse(S.tryorder_feed_status) : null; } catch (e) {}
+    settings.tryorder_feed_status = tfs;
+    settings.tryorder_feed_state = tfs && tfs.state ? tfs.state : 'NO_FEED';
+    settings.tryorder_feed_ok = !!(tfs && tfs.state === 'OK' && tfs.epoch && (Date.now() / 1000 - tfs.epoch) < 120);
     settings.feed_ok = !!(fs && fs.state === 'OK' && fs.epoch && (Date.now() / 1000 - fs.epoch) < 120);
     /* item 28: clock-skew-proof freshness — when the settings row's
        server-side updated_at exists, "the stamp changed within the
@@ -1426,7 +1449,7 @@ Tayyar.load();
      hydration or drop the app into demo mode). */
   var ordersColsOk = true;
   var RIDER_COLS = 'id,name,phone,pin,app_version,is_active,is_online,on_shift,shift_started_at,online_since,last_lat,last_lng,gps_accuracy,last_seen_at,last_offer_at,force_logout_at,cash_settled_at,cash_settled_amount,shift_ended_at';
-  var ORDER_COLS = 'id,source,external_code,customer_name,customer_phone,address_text,zone_name,notes,urgent,items,total,is_cash,cash_to_collect,cash_collected,fee_manual,status,assigned_rider_id,offered_rider_id,rejected_ids,offer_expires_at,created_at,offered_at,accepted_at,picked_at,delivered_at,cust_lat,cust_lng,calls,overrides,manual_log,manually_closed,closed_at,problem_reports,cancel_reason,delivered_lat,delivered_lng,door_wait_since,returned_at';
+  var ORDER_COLS = 'id,source,external_code,store_id,source_order_type,customer_name,customer_phone,address_text,zone_name,notes,urgent,items,total,is_cash,cash_to_collect,cash_collected,fee_manual,status,assigned_rider_id,offered_rider_id,rejected_ids,offer_expires_at,created_at,offered_at,accepted_at,picked_at,delivered_at,cust_lat,cust_lng,calls,overrides,manual_log,manually_closed,closed_at,problem_reports,cancel_reason,delivered_lat,delivered_lng,door_wait_since,returned_at';
   function fetchOrders(since) {
     var cols = ordersColsOk ? ORDER_COLS : '*';
     return api('GET', 'riders_app_orders?select=' + cols + '&created_at=gte.' + encodeURIComponent(since) + '&order=created_at.desc&limit=500')
@@ -1700,7 +1723,16 @@ Tayyar.load();
           shiftSide.push(function () { return api('POST', 'riders_app_shifts', { rider_id: uuid, started_at: iso(r.shift_started_at) }); });
         }
         if (!r.shift_started_at && old.shift_started_at) {
-          shiftSide.push(function () { return api('PATCH', 'riders_app_shifts?rider_id=eq.' + uuid + '&ended_at=is.null', { ended_at: new Date().toISOString() }); });
+          var lastSettle = (Tayyar.state.activity || []).filter(function (e) {
+            return e.type === 'settlement' && e.rider_id === r.id;
+          })[0];
+          var closeBody = { ended_at: iso(r.shift_ended_at) || new Date().toISOString() };
+          if (lastSettle) {
+            closeBody.delivered_count = lastSettle.delivered || 0;
+            closeBody.fees_total = lastSettle.fees || 0;
+            closeBody.cash_handed = lastSettle.received != null ? lastSettle.received : (lastSettle.cash || 0);
+          }
+          shiftSide.push(function () { return api('PATCH', 'riders_app_shifts?rider_id=eq.' + uuid + '&ended_at=is.null', closeBody); });
         }
       }
       job(function () {
@@ -2215,7 +2247,34 @@ Tayyar.load();
       });
   }
 
-  window.TayyarLive = { refresh: refresh, hardDeleteRider: hardDeleteRider, assignOrderManager: assignOrderManager, searchOrders: searchOrders };
+  /* Rider day report (calendar inside the report): shifts overlapping
+     the local day + orders delivered that day, fetched on demand. */
+  function riderDayReport(riderUuid, dayStartMs) {
+    var from = new Date(dayStartMs).toISOString();
+    var to = new Date(dayStartMs + 86400e3).toISOString();
+    var wide = new Date(dayStartMs - 86400e3).toISOString();
+    return Promise.all([
+      api('GET', 'riders_app_shifts?select=*&rider_id=eq.' + riderUuid +
+        '&started_at=gte.' + encodeURIComponent(wide) + '&started_at=lt.' + encodeURIComponent(to) +
+        '&order=started_at.asc&limit=50').catch(function () { return []; }),
+      api('GET', 'riders_app_orders?select=' + (ordersColsOk ? ORDER_COLS : '*') +
+        '&assigned_rider_id=eq.' + riderUuid + '&status=eq.delivered' +
+        '&delivered_at=gte.' + encodeURIComponent(from) + '&delivered_at=lt.' + encodeURIComponent(to) +
+        '&order=delivered_at.asc&limit=500')
+    ]).then(function (res) {
+      var shifts = (res[0] || []).map(function (s) {
+        return { started_at: ms(s.started_at), ended_at: ms(s.ended_at),
+          delivered_count: s.delivered_count, fees_total: s.fees_total != null ? Number(s.fees_total) : null,
+          cash_handed: s.cash_handed != null ? Number(s.cash_handed) : null };
+      }).filter(function (s) {
+        return s.started_at != null && s.started_at < dayStartMs + 86400e3 &&
+          (s.ended_at == null || s.ended_at > dayStartMs);
+      });
+      return { shifts: shifts, orders: (res[1] || []).map(orderFromDb) };
+    });
+  }
+
+  window.TayyarLive = { refresh: refresh, hardDeleteRider: hardDeleteRider, assignOrderManager: assignOrderManager, searchOrders: searchOrders, riderDayReport: riderDayReport };
 })();
 </script>
 <script>
@@ -2887,9 +2946,18 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
      (accepted/picked/delivered/cancelled) its alert disappears by
      itself. Clicking a card also marks its order «seen». There is NO
      manual «فهمت» chore.
-   - System-level states (demo/fallback, feed down / SESSION_EXPIRED,
-     settlement due, peak forecast) share ONE slim strip at the top —
-     highest priority wins, it clears itself when the state clears.
+   - System-level states (demo/fallback, feed down, settlement due,
+     peak forecast) share ONE slim strip at the top — highest priority
+     wins, it clears itself when the state clears.
+   - PORTAL BLOCKED (HUMAN_CHECK / SESSION_EXPIRED) is escalated OUT
+     of the strip (Tarek 2026-12-10 11:34: «دي عايز انذار عليها
+     مخصوص»): a giant flashing red banner #portalBlock that PERSISTS
+     while the portal is blocked, a dedicated loud siren on an 18s
+     cycle, and a live «واقفة من X دقيقة» counter. Its «فهمت» button
+     only SNOOZES the sound for 2 minutes — the banner never hides
+     while blocked. When the feed returns OK everything stops by
+     itself and a «رجعت البوابة» toast flashes once. DISPATCHER ONLY,
+     like the rest of the feed alerting.
      EVERY strip warning carries a working «فهمت» button: pressing it
      hides the strip for the rest of that continuous state EPISODE (and
      silences its sound); if the state clears and later recurs, the
@@ -2968,7 +3036,16 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       '@keyframes alStage{0%{background:#FFF3E0}100%{}}' +
       '.al-done{animation:alDone 1.5s ease-out}' +
       '@keyframes alDone{0%{box-shadow:inset 0 0 0 3px #43A047,0 0 22px rgba(67,160,71,.85);background:#E8F5E9}100%{}}' +
-      '#offer.portalflash{animation:alBlink .7s infinite}';
+      '#offer.portalflash{animation:alBlink .7s infinite}' +
+      /* dedicated portal-block banner: giant, flashing, persistent —
+         NOT the slim strip. Sits above everything (strip included). */
+      '#portalBlock{position:fixed;top:0;left:0;right:0;z-index:10001;display:none;box-sizing:border-box;background:#B71C1C;color:#fff;border-bottom:4px solid #FF5252;padding:14px 16px 12px;text-align:center;box-shadow:0 10px 34px rgba(0,0,0,.55)}' +
+      '#portalBlock.show{display:block;animation:portalFlash 1s infinite}' +
+      '@keyframes portalFlash{0%,100%{background:#B71C1C}50%{background:#E53935}}' +
+      '#portalBlockMain{font-size:21px;font-weight:900;line-height:1.55}' +
+      '#portalBlockSub{font-size:15.5px;font-weight:800;margin-top:3px}' +
+      '#portalBlockBtn{margin-top:9px;background:#fff;color:#B71C1C;border:none;border-radius:9px;padding:8px 26px;font-weight:900;font-size:16px;cursor:pointer;min-height:42px}' +
+      'body.portal-blocked #sysStrip{top:150px}';
     document.head.appendChild(style);
 
     var strip = document.createElement('div');
@@ -2980,6 +3057,16 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
     var toast = document.createElement('div');
     toast.id = 'alToast';
     document.body.appendChild(toast);
+
+    /* Dedicated portal-block banner (HUMAN_CHECK / SESSION_EXPIRED) —
+       dispatcher only in effect: portalKind is only ever set there. */
+    var portalBlock = document.createElement('div');
+    portalBlock.id = 'portalBlock';
+    portalBlock.innerHTML = '<div id="portalBlockMain"></div><div id="portalBlockSub"></div><button type="button" id="portalBlockBtn">فهمت</button>';
+    document.body.appendChild(portalBlock);
+    var portalMain = document.getElementById('portalBlockMain');
+    var portalSub = document.getElementById('portalBlockSub');
+    var portalBtn = document.getElementById('portalBlockBtn');
 
     /* Manager-only quiet feed chip, appended into the page <header>:
        a status dot + label. Never a banner, never a sound, never any
@@ -3033,7 +3120,12 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       feed: function (t) { tone(392, t, 0.35, 'square', 0.6); tone(311, t + 0.4, 0.5, 'square', 0.6); },
       offer: function (t) { [1046, 1318, 1046, 1318].forEach(function (f, i) { tone(f, t + i * 0.18, 0.16, 'square', 0.55); }); },
       info: function (t) { tone(1318, t, 0.14, 'sine', 0.4); tone(1760, t + 0.15, 0.18, 'sine', 0.4); },
-      reject: function (t) { tone(520, t, 0.16, 'square', 0.45); tone(349, t + 0.18, 0.3, 'square', 0.45); }
+      reject: function (t) { tone(520, t, 0.16, 'square', 0.45); tone(349, t + 0.18, 0.3, 'square', 0.45); },
+      /* HUMAN_CHECK siren: a rising-then-falling wail — deliberately
+         unlike newOrder (square beeps), sos (paired sawtooth) and feed
+         (two low squares), so the crew knows THIS sound = portal
+         blocked by the human check. */
+      siren: function (t) { [600, 700, 800, 900, 1000, 1100, 1000, 900, 800, 700].forEach(function (f, i) { tone(f, t + i * 0.09, 0.1, 'sawtooth', 0.55); }); }
     };
     var alarms = {};
     function startAlarm(key, pattern, everyMs) {
@@ -3091,6 +3183,17 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
        the bare state name, so a dismissed warning can NOT re-render
        itself back inside the same episode (the old recreate bug). */
     var feedEp = 0, demoEp = 0, prevFeedDown = false, prevModeKind = null;
+    /* Portal-block escalation state (dispatcher only): kind is the
+       current blocking feed_state, since anchors the elapsed counter
+       at the feed_status epoch of the FIRST observation of this
+       continuous blocked episode (feed_status carries no state-since
+       field — its epoch refreshes every heartbeat). */
+    var portalKind = null;       // 'HUMAN_CHECK' | 'SESSION_EXPIRED' | null
+    var portalSince = 0;         // ms epoch anchor of the blocked episode
+    var portalSnoozeUntil = 0;   // «فهمت» snoozes the SOUND only, 2 min
+    var portalGraceUntil = 0;    // boot grace: first cycle after settle
+    var portalTimer = null;      // 18s siren interval while blocked
+    var portalWasBlocked = false; // arms the one-shot «رجعت البوابة» toast
     function trackEpisodes(st) {
       var mk = mode(st) === 'live' ? 'live' : 'demo';
       if (prevModeKind === null) demoEp = 1;
@@ -3112,6 +3215,15 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       } else if (stripItem.act === 'dismiss') {
         dismissed[stripItem.key] = true; stripItem = null; renderStrip();
       }
+    });
+
+    /* «فهمت» on the portal-block banner: SNOOZES the siren for 2
+       minutes only. It NEVER hides the banner — the banner is up for
+       exactly as long as the portal is blocked. */
+    if (portalBtn) portalBtn.addEventListener('click', function () {
+      if (!portalKind) return;
+      portalSnoozeUntil = Date.now() + 120000;
+      renderPortalBlock();
     });
 
     /* clicking an order card marks the order seen — its 🔔 alert dies */
@@ -3139,18 +3251,30 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
          order intake + manual entry are the dispatcher's job). The
          manager sees only his quiet header chip; the rider, nothing. */
       if (PAGE === 'dispatcher' && st.settings && st.settings.feed_ok === false && st.settings.feed_state !== 'LOADING') {
-        var fk = 'feed@' + feedEp;
-        if (!dismissed[fk]) {
-          var expired = st.settings.feed_state === 'SESSION_EXPIRED';
-          var human = st.settings.feed_state === 'HUMAN_CHECK';
-          return { key: fk, level: 'crit', blink: true, act: 'dismissFeed', btnLabel: 'فهمت',
-            html: expired
-              ? '🔴 البوابة واقعة — جلسة طلبات انتهت! سجّل دخول الواتشر من جديد. دلوقتي وضع يدوي: دخّل الأوردرات يدويًا'
-              : human
-                ? '🟠 تحقق بشري على بوابة طلبات — محتاج ضغطة مطولة من جهاز الفرع. دلوقتي وضع يدوي: دخّل الأوردرات يدويًا لحد ما يتشال'
-                : '🔴 تغذية أوردرات طلبات واقفة — وضع يدوي مؤقتًا: دخّل الأوردرات يدويًا لحد ما التغذية ترجع' };
+        /* HUMAN_CHECK / SESSION_EXPIRED are owned by the giant
+           #portalBlock banner + siren — never duplicated in the strip. */
+        if (st.settings.feed_state !== 'HUMAN_CHECK' && st.settings.feed_state !== 'SESSION_EXPIRED') {
+          var fk = 'feed@' + feedEp;
+          if (!dismissed[fk]) {
+            return { key: fk, level: 'crit', blink: true, act: 'dismissFeed', btnLabel: 'فهمت',
+              html: '🔴 تغذية أوردرات طلبات واقفة — وضع يدوي مؤقتًا: دخّل الأوردرات يدويًا لحد ما التغذية ترجع' };
+          }
+          /* dismissed for this episode -> fall through to lower warnings */
         }
-        /* dismissed for this episode -> fall through to lower warnings */
+      }
+      /* Reconciliation alert (dispatcher only): feed heartbeat note
+         carries reconcile_alert=N when the Order-History sweep ingested
+         a missed active order or found a missed completed one. */
+      if (PAGE === 'dispatcher' && st.settings && st.settings.feed_status) {
+        var rnote = String(st.settings.feed_status.note || '');
+        var rm = rnote.match(/reconcile_alert=(\d+)/);
+        if (rm && parseInt(rm[1], 10) > 0) {
+          var rk = 'reconcile@' + rnote;
+          if (!dismissed[rk]) {
+            return { key: rk, level: 'crit', blink: true, act: 'dismiss', btnLabel: 'فهمت',
+              html: '⚠️ مراجعة الهيستوري لقطت أوردرات كانت هتفوت (' + rm[1] + ') — راجع اللوحة وسجل النشاط دلوقتي' };
+          }
+        }
       }
       if (pendingSettle && !dismissed[pendingSettle.key]) {
         return { key: pendingSettle.key, level: 'warn', blink: false, act: 'dismiss', btnLabel: 'فهمت',
@@ -3175,6 +3299,90 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       if (stripTxt.innerHTML !== stripItem.html) stripTxt.innerHTML = stripItem.html;
       if (stripItem.btnLabel) { stripBtn.style.display = ''; stripBtn.textContent = stripItem.btnLabel; }
       else stripBtn.style.display = 'none';
+    }
+
+    /* ---------------- portal-block escalation (dispatcher) ---------
+       HUMAN_CHECK gets the dedicated 'siren' wail; SESSION_EXPIRED
+       keeps the 'feed' pattern — both on the same 18s cycle, both
+       snooze-only, both self-clearing when the feed returns OK. */
+    function portalPlay() {
+      if (!portalKind || muted()) return;
+      var now = Date.now();
+      if (now < portalSnoozeUntil || now < portalGraceUntil) return;
+      if (!ac()) return;
+      PATTERNS[portalKind === 'HUMAN_CHECK' ? 'siren' : 'feed'](ctx.currentTime + 0.02);
+    }
+    function fmtElapsed(since) {
+      var mins = Math.max(0, Math.floor((Date.now() - since) / 60000));
+      if (mins < 1) return 'من أقل من دقيقة';
+      if (mins === 1) return 'من دقيقة';
+      if (mins === 2) return 'من دقيقتين';
+      if (mins <= 10) return 'من ' + mins + ' دقائق';
+      return 'من ' + mins + ' دقيقة';
+    }
+    function renderPortalBlock() {
+      if (!portalKind) {
+        portalBlock.classList.remove('show');
+        document.body.classList.remove('portal-blocked');
+        return;
+      }
+      portalMain.textContent = portalKind === 'HUMAN_CHECK'
+        ? '⚠️ البوابة واقفة على فحص بشري — الأوردرات مش بتدخل — حد يعدّي الفحص (اضغط مطولًا) من جهاز الفرع'
+        : portalKind === 'TO_SESSION'
+        ? '⚠️ مغذّي اوردر واقف — جلسة اوردر انتهت — أوردرات اوردر مش بتدخل — حد يسجّل دخول مراقب اوردر من جهاز الفرع'
+        : portalKind === 'TO_GATE'
+        ? '⚠️ مغذّي اوردر واقف — بوابة الموقع/الصفحة مش بتتقرأ — أوردرات اوردر مش بتدخل — حد يبص على مراقب اوردر من جهاز الفرع'
+        : '⚠️ البوابة واقفة — جلسة طلبات انتهت — الأوردرات مش بتدخل — حد يسجّل دخول الواتشر من جديد من جهاز الفرع';
+      var sub = '⏱ واقفة ' + fmtElapsed(portalSince);
+      if (Date.now() < portalSnoozeUntil) sub += ' — الصوت متكتم مؤقتًا وهيرجع لو لسه واقفة';
+      portalSub.textContent = sub;
+      portalBlock.classList.add('show');
+      document.body.classList.add('portal-blocked');
+    }
+    function startPortal(kind, st, atBaseline) {
+      var fs = st.settings && st.settings.feed_status;
+      var anchor = (fs && fs.epoch) ? fs.epoch * 1000 : Date.now();
+      if (anchor > Date.now()) anchor = Date.now(); // skewed watcher clock: never negative elapsed
+      portalKind = kind; portalSince = anchor; portalWasBlocked = true;
+      stopAlarm('feed'); // the siren replaces the generic feed alarm
+      if (atBaseline) {
+        /* page opened mid-emergency: banner NOW, first siren cycle
+           after the settle grace — no boot storm. */
+        portalGraceUntil = Date.now() + 5000;
+        setTimeout(portalPlay, 5000);
+      } else portalPlay();
+      if (portalTimer) clearInterval(portalTimer);
+      portalTimer = setInterval(portalPlay, 18000);
+      renderPortalBlock();
+    }
+    function stopPortal(feedBack) {
+      portalKind = null; portalSnoozeUntil = 0; portalGraceUntil = 0;
+      if (portalTimer) { clearInterval(portalTimer); portalTimer = null; }
+      renderPortalBlock();
+      if (feedBack && portalWasBlocked) {
+        portalWasBlocked = false;
+        showToast('✅ رجعت البوابة — تغذية الأوردرات شغالة تاني', 'info');
+      }
+    }
+    function updatePortalBlock(st, atBaseline) {
+      if (PAGE !== 'dispatcher') return; // dispatcher ONLY (locked spec)
+      var s = st.settings || {};
+      /* Talabat block has priority; TryOrder block uses the same giant
+         banner/siren tier (dispatcher-only) when Talabat is healthy. */
+      var kind = null;
+      if (mode(st) === 'live' && s.feed_ok === false && s.feed_state !== 'LOADING' &&
+          (s.feed_state === 'HUMAN_CHECK' || s.feed_state === 'SESSION_EXPIRED'))
+        kind = s.feed_state;
+      else if (mode(st) === 'live' && s.tryorder_feed_ok === false &&
+               (s.tryorder_feed_state === 'SESSION_EXPIRED' || s.tryorder_feed_state === 'GATE_BLOCKED'))
+        kind = s.tryorder_feed_state === 'SESSION_EXPIRED' ? 'TO_SESSION' : 'TO_GATE';
+      if (kind) {
+        if (!portalKind) startPortal(kind, st, atBaseline);
+        else if (portalKind !== kind) { portalKind = kind; renderPortalBlock(); portalPlay(); }
+        else renderPortalBlock();
+      } else if (portalKind) {
+        stopPortal(s.feed_ok === true || s.tryorder_feed_ok === true);
+      }
     }
 
     function decorateCards(st) {
@@ -3285,6 +3493,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         st.riders.forEach(function (r) { prevRiders[r.id] = { is_online: r.is_online }; });
         prevSettings = { intake_paused: st.settings.intake_paused };
         decorateCards(st);
+        updatePortalBlock(st, true);
         stripItem = computeStrip(st);
         renderStrip();
         renderFeedChip(st);
@@ -3293,6 +3502,10 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         if (hasSos(st) && !IS_RIDER && soundOK(st)) startAlarm('sos', 'sos', 3200);
         return;
       }
+
+      /* portal-block escalation runs before everything else in the
+         steady-state path: it owns HUMAN_CHECK / SESSION_EXPIRED. */
+      updatePortalBlock(st, false);
 
       /* ---- order diffs (events AFTER the baseline) ---- */
       var unseenFresh = 0;
@@ -3355,7 +3568,9 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       var feedDown = st.settings.feed_ok === false && st.settings.feed_state !== 'LOADING';
       if (feedDown && m === 'live' && PAGE === 'dispatcher') {
         document.body.classList.add('portal-down');
-        if (!feedSoundMuted && soundOK(st)) startAlarm('feed', 'feed', 5000);
+        /* while the portal-block siren owns the state, the generic
+           feed alarm stays off (startPortal also stops it). */
+        if (!feedSoundMuted && soundOK(st) && !portalKind) startAlarm('feed', 'feed', 5000);
         if (!feedNotified) {
           notify('طيار كانساس — البوابة واقعة', st.settings.feed_state === 'SESSION_EXPIRED' ? 'جلسة طلبات انتهت، محتاجة تسجيل دخول' : st.settings.feed_state === 'HUMAN_CHECK' ? 'تحقق بشري على البوابة — محتاج ضغطة مطولة من جهاز الفرع' : 'تغذية الأوردرات توقفت');
           feedNotified = true;
@@ -3419,6 +3634,9 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
 
     if (typeof Tayyar !== 'undefined' && Tayyar.onChange) Tayyar.onChange(watch);
     setInterval(function () { if (typeof Tayyar !== 'undefined') watch(Tayyar.state); }, 5000);
+    /* portal-block ticker: keeps the «واقفة من X دقيقة» counter live
+       and re-renders the snooze note the moment the snooze lapses. */
+    setInterval(function () { if (portalKind) renderPortalBlock(); }, 1000);
     if (typeof Tayyar !== 'undefined') watch(Tayyar.state);
 
     /* rider page: ring + flash while the offer overlay is visible
