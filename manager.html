@@ -274,6 +274,15 @@ function distM(aLat, aLng, bLat, bLng) {
   const h = Math.sin(dLa / 2) ** 2 + Math.cos(aLat * Math.PI / 180) * Math.cos(bLat * Math.PI / 180) * Math.sin(dLo / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
 }
+/* GPS-accuracy credit (UX item 12): fence checks subtract the fix's
+   reported accuracy from the measured distance — standing at the branch
+   with a ±40 m fix must not read as 40 m away — capped at 50 m so a very
+   poor fix cannot unlock a fence from far away. Mirrors Geo.kt. */
+const GPS_ACC_CREDIT_CAP_M = 50;
+function effectiveDistM(dist, accuracy) {
+  const credit = Math.min(Math.max(Number(accuracy) || 0, 0), GPS_ACC_CREDIT_CAP_M);
+  return Math.max(0, dist - credit);
+}
 /* SOS entries of a state, as a list — normalizes BOTH the current
    per-rider map shape and the legacy single-object shape
    ({rider_id, at, lat, lng}) written by older clients. */
@@ -716,26 +725,30 @@ const Tayyar = {
     const r = this.riderById(riderId); if (r) r.last_offer_at = now();
     this.save();
   },
-  /* Geofence check for a step. Returns { ok, dist (m), radius (m), target }.
-     target is 'branch' for pickup, 'customer' for delivery, null for
-     steps that are not location-locked. */
+  /* Geofence check for a step. Returns { ok, dist (raw m), effDist (m after
+     the capped GPS-accuracy credit — what ok is judged on), radius (m),
+     target }. target is 'branch' for pickup, 'customer' for delivery, null
+     for steps that are not location-locked. */
   fenceFor(order, next) {
     const r = this.riderById(order.assigned_rider_id);
+    const acc = r ? r.gps_accuracy : null;
     if (next === 'picked') {
       /* already picked (e.g. a rescue transfer handed the order over
          mid-route): the pickup step is DONE — no branch fence may block
          the rescuing rider, who is wherever the breakdown happened. */
       if (order.picked_at) return { ok: true, dist: 0, radius: this.state.settings.branch_fence_m, target: 'branch' };
-      if (!r || r.lat == null) return { ok: false, dist: Infinity, radius: this.state.settings.branch_fence_m, target: 'branch' };
+      if (!r || r.lat == null) return { ok: false, dist: Infinity, effDist: Infinity, radius: this.state.settings.branch_fence_m, target: 'branch' };
       const d = distM(r.lat, r.lng, BRANCH.lat, BRANCH.lng);
-      return { ok: d <= this.state.settings.branch_fence_m, dist: d, radius: this.state.settings.branch_fence_m, target: 'branch' };
+      const eff = effectiveDistM(d, acc);
+      return { ok: eff <= this.state.settings.branch_fence_m, dist: d, effDist: eff, radius: this.state.settings.branch_fence_m, target: 'branch' };
     }
     if (next === 'delivered') {
-      if (!r || r.lat == null) return { ok: false, dist: Infinity, radius: this.state.settings.customer_fence_m, target: 'customer' };
+      if (!r || r.lat == null) return { ok: false, dist: Infinity, effDist: Infinity, radius: this.state.settings.customer_fence_m, target: 'customer' };
       const d = distM(r.lat, r.lng, order.cust_lat, order.cust_lng);
-      return { ok: d <= this.state.settings.customer_fence_m, dist: d, radius: this.state.settings.customer_fence_m, target: 'customer' };
+      const eff = effectiveDistM(d, acc);
+      return { ok: eff <= this.state.settings.customer_fence_m, dist: d, effDist: eff, radius: this.state.settings.customer_fence_m, target: 'customer' };
     }
-    return { ok: true, dist: 0, radius: 0, target: null };
+    return { ok: true, dist: 0, effDist: 0, radius: 0, target: null };
   },
   advance(orderId, next) {
     const o = this.orderById(orderId); if (!o) return false;
@@ -971,7 +984,7 @@ const Tayyar = {
      the settlement confirm first (summary + activity log entry). */
   startShift(riderId) {
     const r = this.riderById(riderId); if (!r || !r.is_active || r.lat == null) return false;
-    if (distM(r.lat, r.lng, BRANCH.lat, BRANCH.lng) > this.state.settings.branch_fence_m) return false;
+    if (effectiveDistM(distM(r.lat, r.lng, BRANCH.lat, BRANCH.lng), r.gps_accuracy) > this.state.settings.branch_fence_m) return false;
     r.on_shift = true; r.shift_started_at = now(); r.online_since = now();
     r.is_online = true; r.last_seen_at = now();
     this.save(); return true;
@@ -1584,11 +1597,12 @@ Tayyar.load();
     pushErrorCount++;
     console.warn('[Tayyar] push failed:', what, err && err.message);
     try { window.dispatchEvent(new CustomEvent('tayyar-push-error', { detail: { what: what, message: String((err && err.message) || err) } })); } catch (e) {}
-    showSyncToast('⚠️ لم يتم حفظ آخر تغيير على الخادم (' + what + ') — جارٍ إعادة المحاولة تلقائيًا', false);
+    showSyncToast('النت ضعيف — شغلك محفوظ وهيتبعت لوحده', false);
   }
   function notePushRecovered() {
     if (!pushErrorCount) return;
     pushErrorCount = 0;
+    try { window.dispatchEvent(new CustomEvent('tayyar-push-ok')); } catch (e) {}
     showSyncToast('✅ تم حفظ كل التغييرات على الخادم', true);
   }
 
@@ -1641,7 +1655,16 @@ Tayyar.load();
       if (o.status === 'delivered' && o.delivered_at) patch.delivered_at = iso(o.delivered_at);
       if (o.status === 'new') { patch.offered_rider_id = null; patch.offer_expires_at = null; }
     }
-    if (o.assigned_rider_id !== old.assigned_rider_id && o.status !== 'offered' && o.status !== 'accepted') patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id);
+    /* Stage stamps ride along whenever they changed, whatever the final
+       status is (UX item 10): pickup now goes straight to on_the_way in
+       one tap, and the coalesced push must still carry picked_at — the
+       server trigger only stamps a flip TO 'picked', which this combined
+       patch never shows it. Same for accepted_at/delivered_at. Clearing to null also rides
+       along (UX item 4 undo of manual close restores prior stamps). */
+    if ((o.accepted_at || null) !== (old.accepted_at || null)) patch.accepted_at = iso(o.accepted_at);
+    if ((o.picked_at || null) !== (old.picked_at || null)) patch.picked_at = iso(o.picked_at);
+    if ((o.delivered_at || null) !== (old.delivered_at || null)) patch.delivered_at = iso(o.delivered_at);
+    if (o.assigned_rider_id !== old.assigned_rider_id && o.status !== 'accepted') patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id);
     if (o.offered_rider_id !== old.offered_rider_id && o.status !== 'offered') patch.offered_rider_id = uuidOf('rider', o.offered_rider_id);
     if (o.fee_manual !== old.fee_manual) patch.fee_manual = o.fee_manual;
     if (o.cash_collected !== old.cash_collected) patch.cash_collected = o.cash_collected;
@@ -3019,6 +3042,16 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
      screen mid-SOS must hear it.)
    - Sounds: loud WebAudio patterns. Mute (localStorage 'tayyar_mute',
      shared with the pages' mute button) silences sound only.
+   - THREE ALERT LEVELS (UX 7, dispatcher): RED + voice = portal human
+     check / session expired (giant banner + siren) and SOS (repeating
+     alarm) — the only things that scream. YELLOW = late / cooling
+     food: amber card outline + badge and ONE soft warn tone on the
+     transition, never a repeating alarm. SILENT = rider in/out of
+     shift: no toast, no sound — an entry in window.TayyarAlertLog
+     only (the dispatcher reads it from the ⚙ panel). The mute button
+     is the big first button in that panel; muted state also shows as
+     🔇 on the ⚙ button itself. Manager/rider behaviour is unchanged:
+     every level change below is gated to the dispatcher page.
    - FALLBACK (backend unreachable -> demo data): NO sounds at all —
      fake orders must never scream — and the strip shows an unmissable
      demo warning for as long as the fallback lasts.
@@ -3030,6 +3063,8 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
     var PAGE = /rider\.html/.test(location.pathname) ? 'rider'
       : /manager\.html/.test(location.pathname) ? 'manager' : 'dispatcher';
     var IS_RIDER = PAGE === 'rider', IS_MGR = PAGE === 'manager';
+    var IS_DISP = PAGE === 'dispatcher';
+    if (IS_DISP && document.body && document.body.classList) document.body.classList.add('al-dispatcher');
 
     /* ---------------- styles ---------------- */
     var style = document.createElement('style');
@@ -3057,6 +3092,12 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       '.al-badge{font-weight:900;font-size:13.5px;border-radius:12px;padding:3px 11px;color:#fff;white-space:nowrap}' +
       '.al-badge-new{background:#FB8C00;animation:alBlink 1s infinite}' +
       '.al-badge-late{background:#E53935}' +
+      /* UX 7 YELLOW level (dispatcher only): late/cooling are amber,
+         not red — red is reserved for portal-block + SOS. */
+      'body.al-dispatcher .al-late{box-shadow:inset 0 0 0 2.5px #F9A825, 0 0 14px rgba(249,168,37,.4)!important}' +
+      'body.al-dispatcher .al-badge-late{background:#F9A825;color:#4E3200}' +
+      'body.al-dispatcher .al-cool{box-shadow:inset 0 0 0 2.5px #FFB300, 0 0 12px rgba(255,179,0,.35)!important}' +
+      '.al-badge-cool{background:#FFB300;color:#4E3200}' +
       /* portal-down: manual entry becomes the highlighted path (dispatcher only) */
       'body.portal-down #newOrderBox{outline:4px solid #B71C1C;box-shadow:0 0 0 6px rgba(183,28,28,.25)}' +
       /* manager-only quiet feed chip (lives in the header): status dot +
@@ -3159,6 +3200,9 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       offer: function (t) { [1046, 1318, 1046, 1318].forEach(function (f, i) { tone(f, t + i * 0.18, 0.16, 'square', 0.55); }); },
       info: function (t) { tone(1318, t, 0.14, 'sine', 0.4); tone(1760, t + 0.15, 0.18, 'sine', 0.4); },
       reject: function (t) { tone(520, t, 0.16, 'square', 0.45); tone(349, t + 0.18, 0.3, 'square', 0.45); },
+      /* UX 7 YELLOW tone: two soft sine notes, played ONCE on a
+         late/cooling transition — audible, never an alarm loop. */
+      warn: function (t) { tone(660, t, 0.22, 'sine', 0.35); tone(550, t + 0.24, 0.3, 'sine', 0.35); },
       /* HUMAN_CHECK siren: a rising-then-falling wail — deliberately
          unlike newOrder (square beeps), sos (paired sawtooth) and feed
          (two low squares), so the crew knows THIS sound = portal
@@ -3195,6 +3239,23 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       return ['new', 'offered', 'accepted', 'picked', 'on_the_way'].indexOf(o.status) >= 0 &&
         (Date.now() - o.created_at) > ((st.settings && st.settings.target_minutes) || 45) * 60000;
     }
+    /* UX 7 YELLOW: food cooling at the branch — same definition as the
+       dispatcher's isCooling (pre-pickup statuses only; picked_at is
+       not consulted, so a stale stamp after an undo cannot hide it). */
+    function isCoolingO(o, st) {
+      return ['new', 'offered', 'accepted'].indexOf(o.status) >= 0 &&
+        (Date.now() - o.created_at) > ((st.settings && st.settings.cooling_minutes) || 15) * 60000;
+    }
+    /* UX 7 SILENT level: an in-memory log (window.TayyarAlertLog) is
+       the ONLY place rider in/out shows on the dispatcher. Capped;
+       never persisted, never pushed — a flapping rider phone must not
+       spam the shared activity log / DB. */
+    var alertLog = [];
+    window.TayyarAlertLog = alertLog;
+    function logAlert(level, text) {
+      alertLog.push({ at: Date.now(), level: level, text: text });
+      if (alertLog.length > 60) alertLog.splice(0, alertLog.length - 60);
+    }
     var toastTimer = null;
     function showToast(text, pattern) {
       toast.textContent = text;
@@ -3209,6 +3270,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
     var prevOrders = {}, prevRiders = {}, prevSettings = {};
     var seenNew = {};        // orderId -> true once the dispatcher has seen/clicked it (or it pre-dates the baseline)
     var latePrev = {};       // orderId -> true while late (for transition sounds)
+    var coolPrev = {};       // orderId -> true while cooling (UX 7 yellow transitions)
     var dismissed = {};      // strip EPISODE key -> true once «فهمت» was pressed for that episode
     var feedSoundMuted = false, feedNotified = false, sosNotifiedIds = {};
     var pendingSettle = null; // {key, text}
@@ -3382,6 +3444,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       var anchor = (fs && fs.epoch) ? fs.epoch * 1000 : Date.now();
       if (anchor > Date.now()) anchor = Date.now(); // skewed watcher clock: never negative elapsed
       portalKind = kind; portalSince = anchor; portalWasBlocked = true;
+      logAlert('red', kind === 'HUMAN_CHECK' ? '🔴 البوابة واقفة على فحص بشري' : '🔴 جلسة البوابة انتهت/واقفة');
       stopAlarm('feed'); // the siren replaces the generic feed alarm
       if (atBaseline) {
         /* page opened mid-emergency: banner NOW, first siren cycle
@@ -3430,8 +3493,10 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         if (!card) return;
         var isNew = (o.status === 'new' || o.status === 'offered') && !seenNew[o.id];
         var late = isLateO(o, st);
+        var cool = IS_DISP && isCoolingO(o, st);
         card.classList.toggle('al-new', !!isNew);
         card.classList.toggle('al-late', !!late);
+        card.classList.toggle('al-cool', !!cool);
         var box = card.querySelector('.al-badges');
         if (!box) {
           box = document.createElement('span');
@@ -3442,6 +3507,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         var want = '';
         if (isNew) want += '<span class="al-badge al-badge-new">🔔 جديد</span>';
         if (late) want += '<span class="al-badge al-badge-late">⏰ متأخر</span>';
+        if (cool) want += '<span class="al-badge al-badge-cool">🌡 بيبرد</span>';
         if (box.innerHTML !== want) box.innerHTML = want;
       });
     }
@@ -3526,6 +3592,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         st.orders.forEach(function (o) {
           seenNew[o.id] = true;
           if (isLateO(o, st)) latePrev[o.id] = true;
+          if (isCoolingO(o, st)) coolPrev[o.id] = true;
           prevOrders[o.id] = { status: o.status };
         });
         st.riders.forEach(function (r) { prevRiders[r.id] = { is_online: r.is_online }; });
@@ -3572,10 +3639,24 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           if (IS_MGR && o.status === 'delivered') showToast('✅ اتسلم ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'info');
         }
         if ((o.status === 'new' || o.status === 'offered') && !seenNew[o.id]) unseenFresh++;
-        /* late transition -> one sound; the badge itself is derived */
+        /* late transition -> one sound; the badge itself is derived.
+           UX 7: on the dispatcher late is YELLOW (soft warn tone +
+           amber badge); the manager keeps the old late pattern. */
         var late = isLateO(o, st);
-        if (late && !latePrev[o.id]) { latePrev[o.id] = true; if (!IS_RIDER && soundOK(st)) playOnce('late'); }
+        if (late && !latePrev[o.id]) {
+          latePrev[o.id] = true;
+          if (!IS_RIDER && soundOK(st)) playOnce(IS_DISP ? 'warn' : 'late');
+          if (IS_DISP) logAlert('yellow', '⏰ أوردر متأخر ' + orderDisplayCode(o));
+        }
         if (!late) delete latePrev[o.id];
+        /* cooling transition -> YELLOW, dispatcher only, one soft tone */
+        var cool = isCoolingO(o, st);
+        if (cool && !coolPrev[o.id]) {
+          coolPrev[o.id] = true;
+          if (IS_DISP && soundOK(st)) playOnce('warn');
+          if (IS_DISP) logAlert('yellow', '🌡 أكل بيبرد عند الفرع ' + orderDisplayCode(o));
+        }
+        if (!cool) delete coolPrev[o.id];
       });
       /* new-order alarm loop runs while any fresh order is unseen */
       if (!IS_RIDER) {
@@ -3594,7 +3675,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
           var alive = {};
           sosNow.forEach(function (e) {
             alive[e.rider_id] = true;
-            if (!sosNotifiedIds[e.rider_id]) { notify('🆘 استغاثة — طيار كانساس', riderName(st, e.rider_id)); sosNotifiedIds[e.rider_id] = true; }
+            if (!sosNotifiedIds[e.rider_id]) { notify('🆘 استغاثة — طيار كانساس', riderName(st, e.rider_id)); sosNotifiedIds[e.rider_id] = true; logAlert('red', '🚨 استغاثة SOS من ' + riderName(st, e.rider_id)); }
           });
           Object.keys(sosNotifiedIds).forEach(function (id) { if (!alive[id]) delete sosNotifiedIds[id]; });
         } else { stopAlarm('sos'); sosNotifiedIds = {}; }
@@ -3622,7 +3703,10 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       st.riders.forEach(function (r) {
         var before = prevRiders[r.id];
         if (before && before.is_online !== r.is_online && !IS_RIDER && soundOK(st)) {
-          showToast((r.is_online ? '🟢 دخل الشيفت: ' : '⚪ خرج من الشيفت: ') + r.name);
+          /* UX 7 SILENT level: dispatcher gets NO toast/sound for rider
+             in/out — log entry only (⚙ panel). Manager unchanged. */
+          if (IS_DISP) logAlert('silent', (r.is_online ? '🟢 دخل الشيفت: ' : '⚪ خرج من الشيفت: ') + r.name);
+          else showToast((r.is_online ? '🟢 دخل الشيفت: ' : '⚪ خرج من الشيفت: ') + r.name);
         }
         if (!IS_RIDER && before && before.is_online && !r.is_online) {
           var held = (typeof Tayyar !== 'undefined' && Tayyar.cashHeld) ? Tayyar.cashHeld(r.id) : 0;
@@ -3645,7 +3729,7 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       /* ---- strip (single, priority-ordered, self-clearing) ---- */
       var item = computeStrip(st);
       if (item && item.key.indexOf('peak-') === 0 && peakSoundedKey !== item.key && soundOK(st)) {
-        peakSoundedKey = item.key; playOnce('late');
+        peakSoundedKey = item.key; playOnce(IS_DISP ? 'warn' : 'late');
       }
       stripItem = item;
       renderStrip();
