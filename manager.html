@@ -116,6 +116,15 @@
   }
   .marker-dot{width:30px;height:30px;border-radius:50%;border:3px solid #fff;box-shadow:0 1px 5px rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:14px;}
   .branch-marker{background:var(--yellow); border:3px solid var(--red); color:#000; border-radius:8px; font-weight:800; font-size:13px; padding:2px 6px; white-space:nowrap;}
+  /* ---- السهل الممتنع (2026-12-11): one question per screen.
+     Phone-first: bottom thumb tab bar; الشغل is the only default. */
+  .mgr-tabs{position:fixed; bottom:0; left:0; right:0; z-index:900; display:grid; grid-template-columns:repeat(4,1fr); background:var(--card); border-top:3px solid var(--red); padding:6px 6px calc(6px + env(safe-area-inset-bottom)); gap:6px;}
+  .mgr-tabs button{background:transparent; color:var(--muted); border:2px solid transparent; border-radius:12px; font-size:15px; font-weight:900; min-height:56px; cursor:pointer; padding:4px 2px;}
+  .mgr-tabs button.on{background:var(--yellow); color:#000; border-color:var(--red);}
+  body{padding-bottom:84px;}
+  .kpis{grid-template-columns:repeat(4,1fr);}
+  .kpi{padding:9px 2px;} .kpi .v{font-size:26px;} .kpi .k{font-size:12.5px;}
+  @media (min-width:900px){ .mgr-tabs{position:sticky; top:0; bottom:auto; border-top:none; border-bottom:3px solid var(--red);} body{padding-bottom:0;} .kpi .v{font-size:40px;} .kpi .k{font-size:15px;} }
   .empty{color:#888; text-align:center; padding:16px; font-size:17px;}
   /* ---- LIVENESS (Tarek 08:23 «كدا التطبيق هيبقي ممل اوي»): warm
      operations-room identity, proud gold numbers, طيار اليوم in gold,
@@ -189,6 +198,13 @@
 <div id="sosBannerMgr" style="display:none; margin:10px 12px 0; background:#B71C1C; color:#fff; border-radius:14px; padding:14px 16px; font-size:19px; font-weight:900"></div>
 <div id="pauseBannerMgr" style="display:none; margin:10px 12px 0; background:#4A2C00; border:2px solid var(--new); color:#FFD54F; border-radius:14px; padding:11px 16px; font-size:16.5px; font-weight:800">⏸ الاستقبال متوقف مؤقتًا من الديسباتشر — الأوردرات الجديدة واقفة في الطابور</div>
 
+<nav class="mgr-tabs" id="mgrTabs">
+  <button type="button" data-tab="work" class="on" onclick="showMgrTab('work')">🏠 الشغل</button>
+  <button type="button" data-tab="map" onclick="showMgrTab('map')">🗺 الخريطة</button>
+  <button type="button" data-tab="report" onclick="showMgrTab('report')">📊 الإنتاجية</button>
+  <button type="button" data-tab="admin" onclick="showMgrTab('admin')">👥 الإدارة</button>
+</nav>
+
 <div class="kpis" id="kpis"></div>
 
 <div class="wrap">
@@ -206,23 +222,25 @@
     <div id="mgrPinBox"></div>
   </div>
 
-  <div class="panel">
+  <div class="panel" id="panelAdminOff" style="display:none"><div class="empty">👁 الإدارة مقفولة دلوقتي — الديسبتشر بيفتح صلاحية التحكم من عنده وقت ما يحتاجك.</div></div>
+
+  <div class="panel" id="panelOrders">
     <h2>📦 الأوردرات الجارية — الأزمنة حية</h2>
     <div id="liveOrders"></div>
   </div>
 
-  <div class="panel">
-    <h2>🛵 حالة المناديب — الصورة الكاملة</h2>
+  <div class="panel" id="panelRiders">
+    <h2>🛵 حالة المناديب — مين فاضي ومين بره — الصورة الكاملة</h2>
     <div class="cards" id="riderCards"></div>
   </div>
 
-  <div class="panel">
+  <div class="panel" id="panelMap" style="display:none">
     <h2>🗺 الخريطة الحية</h2>
     <div id="map"></div>
   </div>
 
-  <div class="panel">
-    <h2>📊 جدول إنتاجية المناديب اليومية (أساس تسوية آخر الشيفت)</h2>
+  <div class="panel" id="panelReport" style="display:none">
+    <h2>📊 إنتاجية النهاردة — دوس على اسم المندوب لكشفه المناديب اليومية (أساس تسوية آخر الشيفت)</h2>
     <div style="overflow-x:auto"><table id="ranking"></table></div>
   </div>
 </div>
@@ -2437,14 +2455,10 @@ function render(state) {
   const outNow = present.filter(r => state.orders.some(o => o.assigned_rider_id === r.id && o.status === 'on_the_way')).length;
   const atBranch = present.filter(r => { const i = riderStatusInfo(r, state); return i.label === 'في الفرع — جاهز'; }).length;
   document.getElementById('kpis').innerHTML = `
-    <div class="kpi"><div class="v">${arNum(ordersToday.length)}</div><div class="k">أوردرات النهاردة</div></div>
     <div class="kpi"><div class="v" style="color:var(--offered)">${arNum(inFlight)}</div><div class="k">جارية دلوقتي</div></div>
-    <div class="kpi"><div class="v" style="color:var(--delivered)">${arNum(deliveredToday)}</div><div class="k">اتسلمت النهاردة</div></div>
-    <div class="kpi"><div class="v">${arNum(present.length)}</div><div class="k">مناديب حاضرين (في الشيفت)</div></div>
-    <div class="kpi"><div class="v" style="color:#64B5F6">${arNum(online.length)}</div><div class="k">نشطين أونلاين</div></div>
-    <div class="kpi"><div class="v" style="color:#CE93D8">${arNum(outNow)}</div><div class="k">خارج في توصيلة</div></div>
-    <div class="kpi"><div class="v" style="color:#81C784">${arNum(atBranch)}</div><div class="k">في الفرع — جاهزين</div></div>
-    <div class="kpi"><div class="v" style="color:var(--gold-name); font-size:34px">${fmtDur(avgTotalToday(state))}</div><div class="k">متوسط زمن التوصيل النهاردة (الهدف ${arNum(state.settings.target_minutes)} د)</div></div>`;
+    <div class="kpi"><div class="v" style="color:#81C784">${arNum(atBranch)}</div><div class="k">جاهزين في الفرع</div></div>
+    <div class="kpi"><div class="v" style="color:#CE93D8">${arNum(outNow)}</div><div class="k">بره في توصيلة</div></div>
+    <div class="kpi"><div class="v" style="color:var(--delivered)">${arNum(deliveredToday)}</div><div class="k">اتسلمت النهاردة</div></div>`;
 
   // SOS + intake-pause banners (display only — acknowledgement is the dispatcher's)
   const sosB = document.getElementById('sosBannerMgr');
@@ -2453,7 +2467,7 @@ function render(state) {
     sosB.style.display = '';
     sosB.textContent = sosEntries.map(e => {
       const sr = Tayyar.riderById(e.rider_id);
-      return '🚨 استغاثة SOS من المندوب ' + (sr ? sr.name : '؟') + ' — ' + timeAgo(e.at) + ' · موقعه على الخريطة تحت · الديسباتشر بيأكد الاستلام من شاشته';
+      return '🚨 استغاثة SOS من المندوب ' + (sr ? sr.name : '؟') + ' — ' + timeAgo(e.at) + ' · موقعه في تبويب الخريطة · الديسباتشر بيأكد الاستلام من شاشته';
     }).join('  ·  ');
   } else sosB.style.display = 'none';
   document.getElementById('pauseBannerMgr').style.display = state.settings.intake_paused ? '' : 'none';
@@ -2464,7 +2478,8 @@ function render(state) {
   badge.textContent = fleetOn ? '🎛 صلاحية التحكم مفعّلة من الديسباتشر' : '👁 مراقبة فقط — التحكم مقفول من الديسباتشر';
   badge.classList.toggle('on', fleetOn);
   const ctrl = document.getElementById('ctrlPanel');
-  ctrl.style.display = fleetOn ? '' : 'none';
+  ctrl.style.display = (fleetOn && mgrTab === 'admin') ? '' : 'none';
+  document.getElementById('panelAdminOff').style.display = (!fleetOn && mgrTab === 'admin') ? '' : 'none';
   if (fleetOn) {
     const pending = state.orders.filter(o => ['new', 'offered', 'accepted'].includes(o.status));
     const riderOptions = state.riders.filter(r => r.is_active)
@@ -2967,6 +2982,23 @@ function dismissWelcomeMgr() {
   }, 480);
 }
 
+/* ---- tabs: الشغل answers «إيه شغال ومين فاضي؟» only; map/report/admin
+   live behind their tabs. Nothing removed, just hidden until asked. */
+let mgrTab = 'work';
+function showMgrTab(t) {
+  mgrTab = t;
+  document.querySelectorAll('#mgrTabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? '' : 'none'; };
+  show('kpis', t === 'work');
+  show('panelOrders', t === 'work');
+  show('panelRiders', t === 'work');
+  show('panelMap', t === 'map');
+  show('panelReport', t === 'report');
+  if (t !== 'admin') { show('ctrlPanel', false); show('panelAdminOff', false); }
+  if (t === 'map' && typeof map !== 'undefined' && map) setTimeout(() => map.invalidateSize(), 60);
+  __lastRenderHash = ''; renderGuarded(Tayyar.state);
+  window.scrollTo(0, 0);
+}
 initMap();
 mgrThemeIcon();
 /* PERF (2026-12-10): render on state-change ONLY. The old code rebuilt
