@@ -290,6 +290,37 @@ function hasSos(state) { return sosList(state).length > 0; }
    cash_to_collect. Every cash figure (held cash, settlement, day
    close) reads through this — a manual close counts exactly like the
    rider's own close. */
+
+/* Order identity shown everywhere (Tarek 2026-12-11): # + Talabat TMP
+   short code (e.g. #9899), never the long external id. The short code is
+   stored in notes as «طلبات #9899» (TryOrder already stores «اوردر #…»)
+   and in the created event; the long id stays internal for dedupe. */
+function orderShortCode(o) {
+  if (!o) return '';
+  if (o.short_code) return String(o.short_code).replace(/^#/, '');
+  const m = String(o.notes || '').match(/#\s*(\d{3,7})\b/);
+  if (m) return m[1];
+  const raw = String(o.external_code || '').trim();
+  if (/^\d{3,7}$/.test(raw)) return raw;
+  if (/^\d+-\d{3,7}$/.test(raw)) return raw.split('-').pop();
+  return '';
+}
+function orderDisplayCode(o) {
+  const short = orderShortCode(o);
+  if (short) return '#' + short;
+  const raw = String((o && o.external_code) || '').trim();
+  if (!raw) return 'يدوي';
+  if (/^\d+$/.test(raw)) return '#…' + raw.slice(-4) + ' مؤقت';
+  return '#…' + raw.replace(/[^A-Za-z0-9]/g, '').slice(-4) + ' مؤقت';
+}
+function orderCodeMatches(o, q) {
+  const needle = String(q || '').trim().replace(/^#/, '');
+  if (!needle) return true;
+  return orderShortCode(o).includes(needle) ||
+    String((o && o.external_code) || '').includes(needle) ||
+    String((o && o.notes) || '').includes(needle);
+}
+
 function cashOf(o) { return Number(o.cash_collected != null ? o.cash_collected : (o.cash_to_collect || 0)); }
 /* Cash SHORTAGE of a delivered cash order (gap fix: partial payment was
    recorded but flagged NOWHERE): the customer was supposed to hand over
@@ -1307,6 +1338,13 @@ Tayyar.load();
     var prev = Tayyar.state || {};
     var riders = (data.riders || []).map(riderFromDb);
     var orders = (data.orders || []).map(orderFromDb);
+    /* Short TMP code (#9899) lives in notes on new rows and in the
+       created event on older rows — merge it for display everywhere. */
+    var shortByUuid = {};
+    (data.events || []).forEach(function (ev) {
+      if (ev && ev.type === 'created' && ev.data && ev.data.short_code) shortByUuid[ev.order_id] = String(ev.data.short_code);
+    });
+    orders.forEach(function (o) { if (o._uuid && shortByUuid[o._uuid]) o.short_code = shortByUuid[o._uuid]; });
     /* Carry over only orders created locally DURING this live session
        (their POST may still be in flight when a poll lands). Before the
        first hydration there is nothing legitimate to carry — least of all
@@ -2094,7 +2132,7 @@ Tayyar.load();
   function searchOrders(q) {
     var pat = '%25' + encodeURIComponent(String(q || '').trim()) + '%25';
     return api('GET', 'riders_app_orders?select=' + (ordersColsOk ? ORDER_COLS : '*') +
-      '&or=(external_code.ilike.' + pat + ',customer_phone.ilike.' + pat + ')&order=created_at.desc&limit=50')
+      '&or=(external_code.ilike.' + pat + ',notes.ilike.' + pat + ',customer_phone.ilike.' + pat + ')&order=created_at.desc&limit=50')
       .then(function (rows) { return (rows || []).map(orderFromDb); });
   }
 
@@ -2410,7 +2448,7 @@ function render(state) {
       .map(r => `<option value="${r.id}">${esc(r.name)}${r.is_online ? ' 🟢' : ' ⚪'}</option>`).join('');
     document.getElementById('ctrlList').innerHTML = pending.length ? pending.map(o => `
       <div class="ctrl-row">
-        <b>${esc(o.external_code || 'يدوي')}</b>
+        <b>${esc(orderDisplayCode(o))}</b>
         <span>${esc(o.zone_name || o.address_text)} · ${money(o.total)} · ${STATUS[o.status].ar}</span>
         <select id="fc_${o.id}">${riderOptions}</select>
         <button onclick="mgrAssign('${o.id}', document.getElementById('fc_${o.id}').value)">رمي للمندوب</button>
@@ -2437,7 +2475,7 @@ function render(state) {
     const d = durationsOf(o);
     const rider = o.assigned_rider_id ? Tayyar.riderById(o.assigned_rider_id) : (o.offered_rider_id ? Tayyar.riderById(o.offered_rider_id) : null);
     return `<div class="ctrl-row" data-oid="${o.id}">
-      <b>${esc(o.external_code || 'يدوي')}</b>
+      <b>${esc(orderDisplayCode(o))}</b>
       <span class="chip" style="background:${STATUS[o.status].color}">${STATUS[o.status].ar}</span>
       <span>${esc(o.zone_name || '')} · ${esc(riderNameForOrder(o))}</span>
       <span>⏱ انتظار بالفرع: <b>${fmtDur(d.wait)}</b> · الطريق: <b>${fmtDur(d.road)}</b> · الكلي: <b>${fmtDur(d.total)}</b></span>
@@ -2455,7 +2493,7 @@ function render(state) {
     const cur = info.cur;
     return `<div class="rcard${topScorer && topScorer.id === r.id ? ' gold' : ''}" style="${r.is_active ? '' : 'opacity:.5'}">
       <div class="top"><span class="nm stmt-link" title="كشف إنتاجية اليوم" onclick="openStatement('${r.id}')">${esc(r.name)}${topScorer && topScorer.id === r.id ? ' 👑 طيار اليوم' : ''}</span><span class="chip" style="background:${info.color}">${info.label}</span><span class="chip" style="background:#37474F">📱 ${esc(r.app_version || '1.0')}</span>${verCmp(r.app_version || '1.0', state.settings.latest_version || '1.0') < 0 ? '<span class="chip" style="background:#C62828">⬆️ إصدار قديم</span>' : ''}</div>
-      ${cur ? `<div class="ord">📦 الأوردر: <b>${esc(cur.external_code || 'يدوي')}</b> · ${esc(cur.zone_name || '')}<br>⏱ بقاله معاه: <b data-tick="elapsed" data-ts="${cur.accepted_at || ''}">${elapsed(cur.accepted_at)}</b> · الحالة: ${STATUS[cur.status].ar}</div>` : ''}
+      ${cur ? `<div class="ord">📦 الأوردر: <b>${esc(orderDisplayCode(cur))}</b> · ${esc(cur.zone_name || '')}<br>⏱ بقاله معاه: <b data-tick="elapsed" data-ts="${cur.accepted_at || ''}">${elapsed(cur.accepted_at)}</b> · الحالة: ${STATUS[cur.status].ar}</div>` : ''}
       <div class="tally">
         <span>خارج الآن: <b>${arNum(t.outNow)}</b></span>
         <span>اتسلم النهاردة: <b>${arNum(t.delivered)}</b></span>
@@ -2711,7 +2749,7 @@ function stmtOrderLine(o, state) {
   const pay = payLabel(o);
   const when = o.status === 'delivered' ? 'اتسلم ' + fmtClock(o.delivered_at) : STATUS[o.status].ar;
   const late = o.status === 'delivered' && (o.delivered_at - o.created_at) > state.settings.target_minutes * 60000;
-  return (o.external_code || 'يدوي') + ' · ' + (o.zone_name || '—') + ' · الإجمالي ' + money(o.total) + ' · الأجر ' + money(o.fee_manual || 0) + (pay ? ' · ' + pay : '') + ' · ' + when + (late ? ' 🔴 متأخر' : '') + (orderShortage(o) > 0 ? ' · ⚠ ناقص ' + money(orderShortage(o)) + ' عند التسليم' : '');
+  return orderDisplayCode(o) + ' · ' + (o.zone_name || '—') + ' · الإجمالي ' + money(o.total) + ' · الأجر ' + money(o.fee_manual || 0) + (pay ? ' · ' + pay : '') + ' · ' + when + (late ? ' 🔴 متأخر' : '') + (orderShortage(o) > 0 ? ' · ⚠ ناقص ' + money(orderShortage(o)) + ' عند التسليم' : '');
 }
 function statementText(d, state) {
   const t = d.t;
@@ -2742,7 +2780,7 @@ function statementText(d, state) {
     lines.push('———————', '🚫 أوردرات اتلغت وهي معاك:');
     d.cancelledMine.forEach(o => {
       const pay = payLabel(o);
-      lines.push((o.external_code || 'يدوي') + ' · ' + (o.zone_name || '—') + ' · الإجمالي ' + money(o.total) + (pay ? ' · ' + pay : '') + ' · 🚫 ملغي');
+      lines.push(orderDisplayCode(o) + ' · ' + (o.zone_name || '—') + ' · الإجمالي ' + money(o.total) + (pay ? ' · ' + pay : '') + ' · 🚫 ملغي');
     });
   }
   return lines.join('\n');
@@ -2759,7 +2797,7 @@ function openStatement(riderId) {
   const payChip = o => { const p = payLabel(o); return p ? `<span class="chip" style="background:${o.is_cash ? '#2E7D32' : '#1565C0'}">${p}</span>` : ''; };
   const items = d.mine.length ? d.mine.map(o => `
     <div class="stmt-order">
-      <span class="code">${esc(o.external_code || 'يدوي')}</span>
+      <span class="code">${esc(orderDisplayCode(o))}</span>
       <span class="chip" style="background:${STATUS[o.status].color}">${STATUS[o.status].ar}</span>
       ${payChip(o)}
       ${isLate(o, state) ? '<span class="chip" style="background:#E53935">🔴 متأخر</span>' : ''}
@@ -2769,7 +2807,7 @@ function openStatement(riderId) {
     </div>`).join('') : '<div class="empty">لا توجد أوردرات مسندة للمندوب ده النهاردة</div>';
   const cancelledItems = d.cancelledMine.length ? d.cancelledMine.map(o => `
     <div class="stmt-order" style="opacity:.75">
-      <span class="code">${esc(o.external_code || 'يدوي')}</span>
+      <span class="code">${esc(orderDisplayCode(o))}</span>
       <span class="chip" style="background:#E53935">🚫 ملغي</span>
       ${payChip(o)}
       <br>📍 ${esc(o.zone_name || o.address_text || '—')}
@@ -3521,17 +3559,17 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
         if (!before && !IS_RIDER) {
           /* genuinely new order observed while running */
           if (o.status === 'new' || o.status === 'offered') {
-            notify('أوردر جديد — طيار كانساس', (o.external_code || '') + ' ' + (o.customer_name || ''));
+            notify('أوردر جديد — طيار كانساس', orderDisplayCode(o) + ' ' + (o.customer_name || ''));
           } else { seenNew[o.id] = true; }
         }
         if (before && before.status !== o.status && soundOK(st)) {
           if (!IS_RIDER && PAGE === 'dispatcher') {
-            if (o.status === 'accepted') showToast('✔ اتقبل الأوردر ' + (o.external_code || '') + ' — ' + riderName(st, o.assigned_rider_id));
-            else if (before.status === 'offered' && o.status === 'new') showToast('↩ العرض اترفض/انتهى — ' + (o.external_code || ''), 'reject');
-            else if (o.status === 'picked') showToast('📦 المندوب استلم ' + (o.external_code || ''));
-            else if (o.status === 'delivered') showToast('✅ اتسلم ' + (o.external_code || '') + ' — ' + riderName(st, o.assigned_rider_id), 'info');
+            if (o.status === 'accepted') showToast('✔ اتقبل الأوردر ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id));
+            else if (before.status === 'offered' && o.status === 'new') showToast('↩ العرض اترفض/انتهى — ' + orderDisplayCode(o), 'reject');
+            else if (o.status === 'picked') showToast('📦 المندوب استلم ' + orderDisplayCode(o));
+            else if (o.status === 'delivered') showToast('✅ اتسلم ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'info');
           }
-          if (IS_MGR && o.status === 'delivered') showToast('✅ اتسلم ' + (o.external_code || '') + ' — ' + riderName(st, o.assigned_rider_id), 'info');
+          if (IS_MGR && o.status === 'delivered') showToast('✅ اتسلم ' + orderDisplayCode(o) + ' — ' + riderName(st, o.assigned_rider_id), 'info');
         }
         if ((o.status === 'new' || o.status === 'offered') && !seenNew[o.id]) unseenFresh++;
         /* late transition -> one sound; the badge itself is derived */
