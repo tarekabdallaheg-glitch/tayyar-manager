@@ -325,11 +325,11 @@ function hasSos(state) { return sosList(state).length > 0; }
 function orderShortCode(o) {
   if (!o) return '';
   if (o.short_code) return String(o.short_code).replace(/^#/, '');
-  const m = String(o.notes || '').match(/#\s*(\d{3,7})\b/);
+  const m = String(o.notes || '').match(/#\s*(\d{1,7})\b/);
   if (m) return m[1];
   const raw = String(o.external_code || '').trim();
-  if (/^\d{3,7}$/.test(raw)) return raw;
-  if (/^\d+-\d{3,7}$/.test(raw)) return raw.split('-').pop();
+  if (/^\d{1,7}$/.test(raw)) return raw;
+  if (/^\d+-\d{1,7}$/.test(raw)) return raw.split('-').pop();
   return '';
 }
 function orderDisplayCode(o) {
@@ -1246,7 +1246,8 @@ Tayyar.load();
   if (localStorage.getItem('tayyar_force_demo') === '1') return;
 
   var H = { 'apikey': CFG.anon, 'Authorization': 'Bearer ' + CFG.anon, 'Content-Type': 'application/json' };
-  function api(method, path, body, prefer) {
+  function api(method, path, body, prefer, attempt) {
+    attempt = attempt || 0;
     var headers = {}; Object.keys(H).forEach(function (k) { headers[k] = H[k]; });
     if (prefer) headers['Prefer'] = prefer;
     /* 15s timeout: a hung fetch must never wedge the push engine (the old
@@ -1259,9 +1260,27 @@ Tayyar.load();
       signal: ctrl ? ctrl.signal : undefined
     }).then(function (r) {
       done();
-      if (!r.ok) return r.text().then(function (t) { throw new Error(method + ' ' + path + ' -> ' + r.status + ' ' + t.slice(0, 160)); });
+      if (!r.ok) {
+        /* transient 5xx on an idempotent verb: retry quietly instead of
+           flashing a sync error at the dispatcher */
+        if (r.status >= 500 && attempt < 2 && (method === 'GET' || method === 'PATCH')) {
+          return new Promise(function (res) { setTimeout(res, 700 * (attempt + 1)); })
+            .then(function () { return api(method, path, body, prefer, attempt + 1); });
+        }
+        return r.text().then(function (t) { throw new Error(method + ' ' + path + ' -> ' + r.status + ' ' + t.slice(0, 160)); });
+      }
       return r.text().then(function (t) { return t ? JSON.parse(t) : null; });
-    }, function (e) { done(); throw e; });
+    }, function (e) {
+      done();
+      /* dropped connection (seen repeatedly against Supabase): retry
+         GET/PATCH quietly; POSTs are not retried here because the
+         server may have processed them before the drop */
+      if (attempt < 2 && (method === 'GET' || method === 'PATCH')) {
+        return new Promise(function (res) { setTimeout(res, 700 * (attempt + 1)); })
+          .then(function () { return api(method, path, body, prefer, attempt + 1); });
+      }
+      throw e;
+    });
   }
   function rpc(fn, args) { return api('POST', 'rpc/' + fn, args); }
 
