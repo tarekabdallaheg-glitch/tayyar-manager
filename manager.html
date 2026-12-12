@@ -2518,6 +2518,7 @@ function render(state) {
       <span>${esc(o.zone_name || '')} · ${esc(riderNameForOrder(o))}</span>
       <span>⏱ انتظار بالفرع: <b>${fmtDur(d.wait)}</b> · الطريق: <b>${fmtDur(d.road)}</b> · الكلي: <b>${fmtDur(d.total)}</b></span>
       ${isLate(o, state) ? '<span class="chip" style="background:#E53935">🔴 متأخر</span>' : ''}
+      ${fleetOn && ['new','offered','accepted'].includes(o.status) ? `<select id="live_${o.id}">${state.riders.filter(r => r.is_active).map(r => `<option value="${r.id}" ${o.assigned_rider_id === r.id ? 'selected' : ''}>${esc(r.name)}${r.is_online ? ' 🟢' : ' ⚪'}</option>`).join('')}</select><button onclick="mgrAssign('${o.id}', document.getElementById('live_${o.id}').value)">رمي</button>` : ''}
     </div>`;
   }).join('') : '<div class="empty">لا توجد أوردرات جارية</div>';
 
