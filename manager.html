@@ -2248,6 +2248,55 @@ Tayyar.load();
   refresh();
   setInterval(refresh, 5000);
 
+  /* ---- instant sync (2026-12-12, Tarek: «مزامنه التلات برامج فوري») ----
+     Supabase Realtime websocket: any change to orders/riders/settings
+     triggers an immediate refresh (debounced 120ms) on dispatcher and
+     manager pages. The 5s poll stays as a safety net if the socket
+     drops; reconnect with backoff, heartbeat every 25s. */
+  (function realtimeSync() {
+    var ws = null, ref = 0, retryMs = 1000, debounce = null, hb = null;
+    function scheduleRefresh() {
+      if (debounce) return;
+      debounce = setTimeout(function () { debounce = null; refresh(); }, 120);
+    }
+    function connect() {
+      try {
+        ws = new WebSocket(CFG.url.replace('https://', 'wss://') +
+          '/realtime/v1/websocket?apikey=' + encodeURIComponent(CFG.anon) + '&vsn=1.0.0');
+      } catch (e) { setTimeout(connect, retryMs); return; }
+      ws.onopen = function () {
+        retryMs = 1000;
+        ws.send(JSON.stringify({
+          topic: 'realtime:kansas-sync', event: 'phx_join',
+          payload: {
+            access_token: CFG.anon,
+            config: { postgres_changes: [
+              { event: '*', schema: 'public', table: 'riders_app_orders' },
+              { event: '*', schema: 'public', table: 'riders_app_riders' }
+            ] }
+          },
+          ref: String(++ref)
+        }));
+        hb = setInterval(function () {
+          try { ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++ref) })); } catch (e) {}
+        }, 25000);
+      };
+      ws.onmessage = function (ev) {
+        try {
+          var m = JSON.parse(ev.data);
+          if (m.event === 'postgres_changes') scheduleRefresh();
+        } catch (e) {}
+      };
+      ws.onclose = function () {
+        if (hb) { clearInterval(hb); hb = null; }
+        setTimeout(connect, retryMs);
+        retryMs = Math.min(retryMs * 2, 30000);
+      };
+      ws.onerror = function () { try { ws.close(); } catch (e) {} };
+    }
+    connect();
+  })();
+
   /* ---------------- hard delete («حذف نهائي — نمسحه خالص من الفرع») ----
      Tarek's explicit order (2026-12-10) overriding the old archive-only
      rule. The FK layout forces the sequence (all plain NO-ACTION FKs):
@@ -2499,11 +2548,15 @@ function render(state) {
   const ctrl = document.getElementById('ctrlPanel');
   ctrl.style.display = (fleetOn && mgrTab === 'admin') ? '' : 'none';
   document.getElementById('panelAdminOff').style.display = (!fleetOn && mgrTab === 'admin') ? '' : 'none';
+  const __keepSel = {}; let __selFocused = false;
   if (fleetOn) {
     const pending = state.orders.filter(o => ['new', 'offered', 'accepted'].includes(o.status));
     const riderOptions = state.riders.filter(r => r.is_active)
       .map(r => `<option value="${r.id}">${esc(r.name)}${r.is_online ? ' 🟢' : ' ⚪'}</option>`).join('');
-    document.getElementById('ctrlList').innerHTML = pending.length ? pending.map(o => `
+    document.querySelectorAll('#ctrlList select, #liveOrders select').forEach(sel => { __keepSel[sel.id] = sel.value; });
+    __selFocused = document.activeElement && document.activeElement.tagName === 'SELECT' &&
+      (document.getElementById('ctrlList').contains(document.activeElement) || document.getElementById('liveOrders').contains(document.activeElement));
+    if (!__selFocused) document.getElementById('ctrlList').innerHTML = pending.length ? pending.map(o => `
       <div class="ctrl-row">
         <b>${esc(orderDisplayCode(o))}</b>
         <span>${esc(o.zone_name || o.address_text)} · ${money(o.total)} · ${STATUS[o.status].ar}</span>
@@ -2528,7 +2581,7 @@ function render(state) {
 
   // live orders — three stage durations per order, ticking, late flag
   const live = state.orders.filter(o => ACTIVE_STATUSES.includes(o.status)).sort((a, b) => a.created_at - b.created_at);
-  document.getElementById('liveOrders').innerHTML = live.length ? live.map(o => {
+  if (!__selFocused) document.getElementById('liveOrders').innerHTML = live.length ? live.map(o => {
     const d = durationsOf(o);
     const rider = o.assigned_rider_id ? Tayyar.riderById(o.assigned_rider_id) : (o.offered_rider_id ? Tayyar.riderById(o.offered_rider_id) : null);
     return `<div class="ctrl-row" data-oid="${o.id}">
@@ -2540,6 +2593,10 @@ function render(state) {
       ${fleetOn && ['new','offered','accepted'].includes(o.status) ? `<select id="live_${o.id}">${state.riders.filter(r => r.is_active).map(r => `<option value="${r.id}" ${o.assigned_rider_id === r.id ? 'selected' : ''}>${esc(r.name)}${r.is_online ? ' 🟢' : ' ⚪'}</option>`).join('')}</select><button onclick="mgrAssign('${o.id}', document.getElementById('live_${o.id}').value)">رمي</button>` : ''}
     </div>`;
   }).join('') : '<div class="empty">لا توجد أوردرات جارية</div>';
+  Object.keys(__keepSel).forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel && [...sel.options].some(op => op.value === __keepSel[id])) sel.value = __keepSel[id];
+  });
 
   // rider cards — TOTAL visibility per rider
   const topScorer = [...state.riders].filter(r => r.is_active)
