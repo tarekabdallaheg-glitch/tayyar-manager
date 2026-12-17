@@ -280,12 +280,12 @@ const calendarDayStartMs = () => { const d = new Date(); d.setHours(0, 0, 0, 0);
    figure reads through this ONE helper. Before any close exists, fall
    back to the calendar-day start. */
 const dayStartMs = () => {
-  try {
-    const s = (typeof Tayyar !== 'undefined' && Tayyar.state && Tayyar.state.settings) || {};
-    const open = Number(s.current_day_started_at || 0);
-    if (open > 0) return open;
-  } catch (e) {}
-  return calendarDayStartMs();
+  /* Dispatcher day (Tarek 2026-12-15): 09:00 -> 09:00 next morning.
+     After 09:00 a new day opens automatically and the closed day is
+     archived by the dispatcher page (ensureAutoArchive). */
+  const d = new Date(); d.setHours(9, 0, 0, 0);
+  if (Date.now() < d.getTime()) d.setDate(d.getDate() - 1);
+  return d.getTime();
 };
 function distM(aLat, aLng, bLat, bLng) {
   const R = 6371000, dLa = (bLat - aLat) * Math.PI / 180, dLo = (bLng - aLng) * Math.PI / 180;
@@ -297,6 +297,421 @@ function distM(aLat, aLng, bLat, bLng) {
    with a ±40 m fix must not read as 40 m away — capped at 50 m so a very
    poor fix cannot unlock a fence from far away. Mirrors Geo.kt. */
 const GPS_ACC_CREDIT_CAP_M = 50;
+/* ETA (Tarek 2026-12-17): straight-line distance x road factor at an
+   urban motorcycle speed + handover minutes. Destination falls back to
+   the zone centroid (average of that zone's orders that carry customer
+   coordinates) when the order itself has none — never invented. */
+const ETA_ROAD_FACTOR = 1.35, ETA_SPEED_KMH = 22, ETA_HANDOVER_MIN = 3;
+function etaMinutesForMeters(m) {
+  if (m == null || !isFinite(m)) return null;
+  return Math.max(1, Math.round(m * ETA_ROAD_FACTOR / (ETA_SPEED_KMH * 1000 / 60)));
+}
+function etaLegMin(aLat, aLng, bLat, bLng) {
+  if ([aLat, aLng, bLat, bLng].some(v => v == null || !isFinite(Number(v)))) return null;
+  return etaMinutesForMeters(distM(Number(aLat), Number(aLng), Number(bLat), Number(bLng)));
+}
+function zoneCentroid(orders, zoneName) {
+  if (!zoneName) return null;
+  const pts = (orders || []).filter(o => o.zone_name === zoneName && o.cust_lat != null && o.cust_lng != null);
+  if (!pts.length) return null;
+  return { lat: pts.reduce((a, o) => a + Number(o.cust_lat), 0) / pts.length,
+           lng: pts.reduce((a, o) => a + Number(o.cust_lng), 0) / pts.length, n: pts.length };
+}
+function orderEta(o, rider, orders) {
+  if (!o || ['delivered', 'cancelled', 'returned'].includes(o.status)) return null;
+  let dest = (o.cust_lat != null && o.cust_lng != null)
+    ? { lat: Number(o.cust_lat), lng: Number(o.cust_lng), approx: false }
+    : (() => { const c = zoneCentroid(orders, o.zone_name); return c ? { lat: c.lat, lng: c.lng, approx: true } : null; })();
+  if (!dest) return null;
+  const branchLeg = etaLegMin(BRANCH.lat, BRANCH.lng, dest.lat, dest.lng);
+  let mins = null, basis = '';
+  const hasRiderGps = rider && rider.lat != null && rider.lng != null;
+  if (hasRiderGps && ['picked', 'on_the_way'].includes(o.status)) {
+    mins = etaLegMin(rider.lat, rider.lng, dest.lat, dest.lng); basis = 'من مكان الطيار';
+  } else if (hasRiderGps && o.assigned_rider_id) {
+    const toBranch = etaLegMin(rider.lat, rider.lng, BRANCH.lat, BRANCH.lng);
+    if (toBranch != null && branchLeg != null) { mins = toBranch + branchLeg; basis = 'الطيار للفرع ثم للعميل'; }
+  }
+  if (mins == null) { mins = branchLeg; basis = 'من الفرع'; }
+  if (mins == null) return null;
+  mins += ETA_HANDOVER_MIN;
+  return { mins, at: Date.now() + mins * 60000, basis, approx: dest.approx };
+}
+function fmtEta(eta) {
+  if (!eta) return '';
+  const clock = new Date(eta.at).toLocaleTimeString('ar-EG', { hour: 'numeric', minute: '2-digit' });
+  return '⏱️ وصول متوقع ~' + eta.mins.toLocaleString('ar-EG') + ' دقيقة (حوالي ' + clock + ')' + (eta.approx ? ' · تقدير بمركز المنطقة' : '');
+}
+/* ---- Route ordering + delay prediction + phone health (Tarek
+   2026-12-17, features 2/9/10). Pure helpers shared by dispatcher and
+   rider pages; no invented coordinates — an order without a customer
+   pin falls back to its zone centroid (labelled approx) or is left
+   unsequenced at the end. */
+function orderDest(o, orders) {
+  if (o && o.cust_lat != null && o.cust_lng != null)
+    return { lat: Number(o.cust_lat), lng: Number(o.cust_lng), approx: false };
+  const c = o ? zoneCentroid(orders, o.zone_name) : null;
+  return c ? { lat: c.lat, lng: c.lng, approx: true } : null;
+}
+function routePlan(orders, rider, allOrders) {
+  const list = (orders || []).filter(o => o && ['accepted', 'picked', 'on_the_way'].includes(o.status));
+  const withDest = [], noDest = [];
+  list.forEach(o => { const d = orderDest(o, allOrders || list); (d ? withDest : noDest).push({ order: o, dest: d }); });
+  const start = (rider && rider.lat != null && rider.lng != null)
+    ? { lat: Number(rider.lat), lng: Number(rider.lng) } : { lat: BRANCH.lat, lng: BRANCH.lng };
+  /* nearest-neighbour seed, then 2-opt improvement on total road km */
+  const remaining = withDest.slice(); const seq = []; let cur = start;
+  while (remaining.length) {
+    let bi = 0, bd = Infinity;
+    remaining.forEach((x, i) => { const d = distM(cur.lat, cur.lng, x.dest.lat, x.dest.lng); if (d < bd) { bd = d; bi = i; } });
+    const nx = remaining.splice(bi, 1)[0]; seq.push(nx); cur = nx.dest;
+  }
+  const tourKm = arr => { let t = 0, c = start; arr.forEach(x => { t += distM(c.lat, c.lng, x.dest.lat, x.dest.lng); c = x.dest; }); return t; };
+  let improved = true;
+  while (improved && seq.length > 2) {
+    improved = false;
+    for (let i = 0; i < seq.length - 1 && !improved; i++)
+      for (let j = i + 2; j < seq.length; j++) {
+        const cand = seq.slice(0, i + 1).concat(seq.slice(i + 1, j + 1).reverse(), seq.slice(j + 1));
+        if (tourKm(cand) + 1 < tourKm(seq)) { seq.splice(0, seq.length, ...cand); improved = true; break; }
+      }
+  }
+  let cum = 0; cur = start;
+  const stops = seq.map((x, i) => {
+    const legM = distM(cur.lat, cur.lng, x.dest.lat, x.dest.lng); cur = x.dest;
+    const legMin = etaMinutesForMeters(legM) || 0; cum += legMin + ETA_HANDOVER_MIN;
+    return { order: x.order, seq: i + 1, leg_km: Math.round(legM * ETA_ROAD_FACTOR / 100) / 10,
+             leg_mins: legMin, cum_mins: cum, approx: x.dest.approx };
+  });
+  noDest.forEach(x => stops.push({ order: x.order, seq: null, leg_km: null, leg_mins: null, cum_mins: null, approx: false }));
+  return stops;
+}
+/* Delay prediction: warn BEFORE the order is actually late. Predicted
+   total = elapsed + ETA; levels vs settings.target_minutes. */
+function delayRisk(o, rider, orders, settings) {
+  if (!o || ['delivered', 'cancelled', 'returned'].includes(o.status)) return null;
+  const target = Number((settings && settings.target_minutes) || 45);
+  const elapsed = Math.max(0, (Date.now() - (o.created_at || Date.now())) / 60000);
+  const eta = orderEta(o, rider, orders);
+  if (elapsed > target) return { level: 'late', label: '⚠️ متأخر فعلًا', elapsed: Math.round(elapsed), target, eta_mins: eta ? eta.mins : null, slack: Math.round(target - elapsed) };
+  if (!eta) return { level: 'unknown', label: '⏳ مفيش موقع نحسب منه التأخير', elapsed: Math.round(elapsed), target, eta_mins: null, slack: Math.round(target - elapsed) };
+  const predicted = elapsed + eta.mins, slack = Math.round(target - predicted);
+  if (slack < 0) return { level: 'high', label: '🔴 هيتأخر ~' + Math.abs(slack) + ' دقيقة لو كمل كده', elapsed: Math.round(elapsed), target, eta_mins: eta.mins, slack };
+  if (slack <= 10) return { level: 'watch', label: '🟡 على الحافة — فاضل ~' + slack + ' دقيقة هامش', elapsed: Math.round(elapsed), target, eta_mins: eta.mins, slack };
+  return { level: 'ok', label: '🟢 في الوقت — هامش ~' + slack + ' دقيقة', elapsed: Math.round(elapsed), target, eta_mins: eta.mins, slack };
+}
+/* Auto-arrival stamps (feature 3) live in manual_log so they sync to
+   every board without a schema change; kind = branch | customer. */
+function arrivalOf(o, kind) {
+  const log = (o && o.manual_log) || [];
+  for (let i = log.length - 1; i >= 0; i--)
+    if (log[i] && log[i].type === 'arrival' && log[i].kind === kind) return log[i];
+  return null;
+}
+/* Rider phone health (feature 10): last-seen age + GPS accuracy +
+   battery when the device reports it. Missing battery is shown as
+   unknown, never invented. */
+function riderHealth(r, atMs) {
+  if (!r) return { level: 'unknown', label: '—', issues: [] };
+  const t = atMs || Date.now(); const issues = [];
+  const ageMin = r.last_seen_at ? (t - r.last_seen_at) / 60000 : null;
+  if (!r.is_online) issues.push('غير متصل');
+  if (ageMin == null) issues.push('مفيش إشارة موقع');
+  else if (ageMin > 10) issues.push('آخر إشارة من ' + Math.round(ageMin) + ' دقيقة');
+  else if (ageMin > 3) issues.push('الإشارة بتتأخر (' + Math.round(ageMin) + ' د)');
+  if (r.lat == null || r.lng == null) issues.push('مفيش GPS');
+  else if (r.gps_accuracy != null && Number(r.gps_accuracy) > 80) issues.push('GPS ضعيف ±' + Math.round(r.gps_accuracy) + 'م');
+  const batt = (r.battery_pct != null && isFinite(Number(r.battery_pct))) ? Math.round(Number(r.battery_pct)) : null;
+  if (batt != null && batt <= 15 && !r.battery_charging) issues.push('بطارية ' + batt + '٪');
+  else if (batt != null && batt <= 30 && !r.battery_charging) issues.push('بطارية ' + batt + '٪');
+  const level = issues.some(x => /غير متصل|مفيش|آخر إشارة|بطارية 1|بطارية [0-9]٪/.test(x)) ? 'bad'
+    : issues.length ? 'watch' : 'ok';
+  const label = (level === 'ok' ? '🟢 ' : level === 'watch' ? '🟡 ' : '🔴 ') +
+    (batt != null ? '🔋' + batt + '٪' + (r.battery_charging ? '⚡' : '') + ' · ' : '') +
+    (ageMin != null ? 'إشارة من ' + Math.max(0, Math.round(ageMin)) + ' د' : 'مفيش إشارة') +
+    (r.gps_accuracy != null ? ' · GPS ±' + Math.round(r.gps_accuracy) + 'م' : '') +
+    (issues.length ? ' · ' + issues.join('، ') : '');
+  return { level, label, issues, age_min: ageMin, battery_pct: batt };
+}
+
+/* ---- No-answer protocol + tracking link + trip replay (Tarek
+   2026-12-17, features 2/3/7). Evidence lives on the order itself:
+   calls[] (attempts + outcomes), door_wait_since, manual_log
+   (arrival / trail / tracking-link entries) — all already synced by
+   the live layer, so no schema change is needed. ---- */
+const NO_ANSWER_TARGET_CALLS = 3, NO_ANSWER_WAIT_MIN = 10;
+/* ONE no-answer definition everywhere (engine + live orderFromDb):
+   these four outcomes count; answered/whatsapp/attempt do not. */
+const NO_ANSWER_OUTCOMES = ['no_answer', 'busy', 'closed', 'whatsapp_no_reply'];
+function noAnswerCountOf(calls) {
+  return (Array.isArray(calls) ? calls : []).filter(c => c && NO_ANSWER_OUTCOMES.includes(callOutcome(c))).length;
+}
+function callOutcome(c) {
+  if (!c) return 'attempt';
+  if (c.outcome) return c.outcome;
+  if (c.type === 'whatsapp') return 'whatsapp';
+  return 'attempt';
+}
+function noAnswerProtocol(o, atMs) {
+  if (!o) return null;
+  const t = atMs || Date.now();
+  const calls = (Array.isArray(o.calls) ? o.calls : []).filter(Boolean)
+    .slice().sort((a, b) => (a.at || 0) - (b.at || 0));
+  const noAns = calls.filter(c => NO_ANSWER_OUTCOMES.includes(callOutcome(c)));
+  const answered = calls.filter(c => callOutcome(c) === 'answered');
+  const arrival = arrivalOf(o, 'customer');
+  const waitStart = o.door_wait_since || (arrival && arrival.at) ||
+    (noAns.length ? noAns[0].at : null);
+  const waitMin = waitStart ? Math.max(0, Math.round((t - waitStart) / 60000)) : 0;
+  const terminal = ['delivered', 'cancelled', 'returned'].includes(o.status);
+  let stage, next;
+  if (terminal) { stage = 'closed'; next = 'الأوردر اتقفل — البروتوكول بقى سجل إثبات بس'; }
+  else if (answered.length && (!noAns.length || answered[answered.length - 1].at >= noAns[noAns.length - 1].at)) {
+    stage = 'answered'; next = 'العميل رد — كمّل التسليم عادي';
+  } else if (!noAns.length) { stage = 'not_started'; next = 'اتصل بالعميل وسجّل النتيجة'; }
+  else if (noAns.length >= NO_ANSWER_TARGET_CALLS && waitMin >= NO_ANSWER_WAIT_MIN) {
+    stage = 'ready_return'; next = 'اكتمل البروتوكول — جاهز يرجع الفرع بسبب موثّق';
+  } else if (noAns.length >= NO_ANSWER_TARGET_CALLS) {
+    stage = 'waiting'; next = 'استنى لحد ' + NO_ANSWER_WAIT_MIN + ' دقائق عند الباب ثم ارجع';
+  } else { stage = 'calling'; next = 'محاولة ' + (noAns.length + 1) + ' من ' + NO_ANSWER_TARGET_CALLS + ' — اتصل تاني وسجّل النتيجة'; }
+  const reason = 'العميل لا يرد: ' + noAns.length + ' محاولات موثقة' +
+    (waitStart ? ' وانتظار ' + waitMin + ' دقيقة عند الباب' : '') +
+    (calls.length ? ' (إجمالي التواصل ' + calls.length + ')' : '');
+  return { stage, next, reason, calls: calls.length, attempts: noAns.length, no_answer: noAns.length,
+           answered: answered.length, wait_min: waitMin, wait_start: waitStart,
+           target_calls: NO_ANSWER_TARGET_CALLS, target_wait_min: NO_ANSWER_WAIT_MIN,
+           ready_return: stage === 'ready_return',
+           last_call_at: calls.length ? calls[calls.length - 1].at : null };
+}
+/* Tracking link token: stored in manual_log so every board sees the
+   same live link; a newer entry revokes the older one. Expiry is
+   enforced by track.html (delivered/cancelled +2h, hard cap 12h). */
+function trackingLinkOf(o) {
+  const log = (o && o.manual_log) || [];
+  for (let i = log.length - 1; i >= 0; i--)
+    if (log[i] && log[i].type === 'tracking_link' && log[i].token) return log[i];
+  return null;
+}
+function makeTrackingToken() {
+  try {
+    const a = new Uint8Array(18); crypto.getRandomValues(a);
+    return Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+  } catch (e) {
+    return (Date.now().toString(36) + Math.random().toString(36).slice(2) +
+            Math.random().toString(36).slice(2)).replace(/[^a-z0-9]/g, '');
+  }
+}
+/* Trip replay points: trail entries recorded while the order was with
+   the rider, plus honest anchors (branch at pickup, delivered pin).
+   Orders from before trail recording have anchors + timeline only —
+   the replay says so instead of inventing a route. */
+function replayPoints(o) {
+  if (!o) return [];
+  const pts = [];
+  if (o.picked_at) pts.push({ at: o.picked_at, lat: BRANCH.lat, lng: BRANCH.lng, kind: 'branch', label: 'استلم من الفرع' });
+  ((o.manual_log) || []).filter(e => e && e.type === 'trail' && e.lat != null && e.lng != null)
+    .forEach(e => pts.push({ at: e.at, lat: Number(e.lat), lng: Number(e.lng), kind: 'trail', label: 'موقع الطيار' }));
+  if (o.delivered_at && o.delivered_lat != null && o.delivered_lng != null)
+    pts.push({ at: o.delivered_at, lat: Number(o.delivered_lat), lng: Number(o.delivered_lng), kind: 'delivered', label: 'اتسلم هنا' });
+  else if (o.delivered_at && o.cust_lat != null && o.cust_lng != null)
+    pts.push({ at: o.delivered_at, lat: Number(o.cust_lat), lng: Number(o.cust_lng), kind: 'delivered', label: 'اتسلم (نقطة العميل)' });
+  pts.sort((a, b) => (a.at || 0) - (b.at || 0));
+  return pts.filter((p, i) => i === 0 || p.at !== pts[i - 1].at ||
+    distM(p.lat, p.lng, pts[i - 1].lat, pts[i - 1].lng) > 5);
+}
+function replayStops(pts) {
+  const stops = []; let run = null;
+  (pts || []).forEach(p => {
+    if (run && distM(p.lat, p.lng, run.lat, run.lng) <= 60) { run.to = p.at; run.n++; }
+    else { if (run && run.to - run.from >= 3 * 60000) stops.push(run);
+           run = { from: p.at, to: p.at, lat: p.lat, lng: p.lng, n: 1 }; }
+  });
+  if (run && run.to - run.from >= 3 * 60000) stops.push(run);
+  return stops.map(s => ({ ...s, mins: Math.round((s.to - s.from) / 60000) }));
+}
+const TIMELINE_STEP_AR = { new: 'أوردر جديد', offered: 'اتعرض على طيار', accepted: 'الطيار قبل / اتسند',
+  picked: 'استلم من الفرع', on_the_way: 'طلع للتوصيل', delivered: 'اتسلم للعميل',
+  cancelled: 'اتلغى', returned: 'رجع للفرع', closed: 'اتقفل يدويًا', address_edit: 'تعديل عنوان/بيانات' };
+function orderTimeline(o, events) {
+  if (!o) return [];
+  const out = [];
+  const add = (at, label, detail) => { if (at) out.push({ at, label, detail: detail || '' }); };
+  add(o.created_at, 'وصل الأوردر');
+  add(o.offered_at, 'اتعرض على طيار');
+  add(o.accepted_at, 'اتسند لطيار');
+  add(o.picked_at, 'استلم من الفرع');
+  const ab = arrivalOf(o, 'branch'); if (ab) add(ab.at, 'وصل الفرع (GPS)');
+  const ac = arrivalOf(o, 'customer'); if (ac) add(ac.at, 'وصل العميل (GPS)');
+  add(o.door_wait_since, 'عند باب العميل — بدأ الانتظار');
+  (o.calls || []).forEach(c => add(c.at, 'تواصل مع العميل',
+    ({ no_answer: 'مبيردش', busy: 'مشغول', closed: 'موبايله مقفول', answered: 'رد',
+       whatsapp: 'واتساب', whatsapp_no_reply: 'واتساب من غير رد', attempt: 'محاولة اتصال' })[callOutcome(c)] || callOutcome(c)));
+  (o.problem_reports || []).forEach(p => add(p.at, 'بلاغ مشكلة', [p.kind, p.note].filter(Boolean).join(' — ')));
+  (o.manual_log || []).forEach(e => {
+    if (!e || ['trail', 'tracking_link', 'arrival'].includes(e.type)) return;
+    if (e.step) add(e.at, TIMELINE_STEP_AR[e.step] || e.step, e.reason || '');
+  });
+  (events || []).filter(ev => ev && ev.order_id === o.id)
+    .forEach(ev => add(ev.at, TIMELINE_STEP_AR[ev.type] || ev.type, ''));
+  add(o.delivered_at, 'اتسلم للعميل');
+  add(o.returned_at, 'رجع للفرع');
+  out.sort((a, b) => a.at - b.at);
+  return out.filter((e, i) => i === 0 || e.at !== out[i - 1].at || e.label !== out[i - 1].label || e.detail !== out[i - 1].detail);
+}
+
+
+
+/* ===== Design features 4/5/6/8/10 (Tarek 2026-12-17) =====
+   4 side detail drawer (dispatcher UI), 5 kanban columns,
+   6 order-age ring, 8 sun/night auto theme, 10 undo (dispatcher UI).
+   Pure helpers here so dispatcher + rider share them and they are
+   unit-testable. No rider fee, no intake rule is touched. */
+function sunNightMode(atMs) {
+  const h = new Date(atMs == null ? Date.now() : atMs).getHours();
+  return (h >= 6 && h < 18) ? 'sun' : 'night';
+}
+/* Age ring: fraction of the target delivery window already burned.
+   green < 50%, amber 50-100%, red at/past target (late). Finished
+   orders get a full grey/green ring instead of a fake countdown. */
+function orderAgeRing(o, targetMins, atMs) {
+  const target = Number(targetMins) > 0 ? Number(targetMins) : 45;
+  const t = atMs == null ? Date.now() : atMs;
+  const mins = Math.max(0, Math.round((t - ((o && o.created_at) || t)) / 60000));
+  const done = o && (o.status === 'delivered');
+  const cancelled = o && (o.status === 'cancelled' || o.status === 'returned');
+  if (done || cancelled) return { mins, pct: 100, level: done ? 'done' : 'cancelled',
+    color: done ? '#2eaf5f' : '#78909c', label: done ? 'اكتمل' : 'ملغي' };
+  const pct = Math.min(100, Math.round(mins / target * 100));
+  const level = mins >= target ? 'late' : (pct >= 50 ? 'warn' : 'ok');
+  return { mins, pct, level,
+    color: level === 'late' ? '#e53935' : level === 'warn' ? '#ef6c00' : '#2eaf5f',
+    label: level === 'late' ? 'متأخر ' + (mins - target).toLocaleString('ar-EG') + 'د عن الهدف'
+      : 'باقي ' + Math.max(0, target - mins).toLocaleString('ar-EG') + 'د على الهدف' };
+}
+/* Kanban column for an order. A late active order lives ONLY in the
+   late column (never duplicated in its status column), so the board
+   reads as: what needs rescue first, then the normal flow. */
+function kanbanColumn(o, targetMins, atMs) {
+  if (!o) return null;
+  if (o.status === 'delivered' || o.status === 'cancelled' || o.status === 'returned') return null;
+  if (orderAgeRing(o, targetMins, atMs).level === 'late') return 'late';
+  if (o.status === 'new') return 'new';
+  if (o.status === 'on_the_way') return 'way';
+  return 'assigned';
+}
+function kanbanBoard(orders, targetMins, atMs) {
+  const cols = { new: [], assigned: [], way: [], late: [] };
+  (orders || []).forEach(o => { const c = kanbanColumn(o, targetMins, atMs); if (c) cols[c].push(o); });
+  Object.values(cols).forEach(list => list.sort((a, b) => (a.created_at || 0) - (b.created_at || 0)));
+  return cols;
+}
+
+/* ===== Features 1,2,3,4,5 (Tarek 2026-12-17) =====
+   1 return radar, 2 stage-time split, 3 stuck-order rescue,
+   4 workload fairness (km/time/hard trips), 5 peak forecast.
+   Pure functions over orders/riders so they are unit-testable and
+   shared by dispatcher + rider pages. No rider fee is touched. */
+function riderWorkload(riderId, orders, atMs) {
+  const t = atMs || Date.now();
+  const ds = (() => { const d = new Date(t); if (d.getHours() < 9) d.setDate(d.getDate() - 1); d.setHours(9,0,0,0); return d.getTime(); })();
+  let km = 0, mins = 0, hard = 0, trips = 0;
+  (orders || []).forEach(o => {
+    if (o.assigned_rider_id !== riderId || (o.created_at || 0) < ds) return;
+    if (!['accepted','picked','on_the_way','delivered'].includes(o.status)) return;
+    trips++;
+    const dest = orderDest(o, orders);
+    if (dest) {
+      const legKm = distM(BRANCH.lat, BRANCH.lng, dest.lat, dest.lng) * ETA_ROAD_FACTOR / 1000;
+      km += legKm * 2; /* out + return */
+      if (legKm >= 5) hard++;
+    }
+    if (o.picked_at && o.delivered_at) mins += Math.max(0, (o.delivered_at - o.picked_at) / 60000);
+    else if (dest) mins += (etaLegMin(BRANCH.lat, BRANCH.lng, dest.lat, dest.lng) || 0) * 2;
+  });
+  return { km: Math.round(km * 10) / 10, mins: Math.round(mins), hard, trips };
+}
+function returnRadar(riders, orders, atMs) {
+  const t = atMs || Date.now();
+  return (riders || []).filter(r => r.is_active && r.on_shift).map(r => {
+    const mine = (orders || []).filter(o => o.assigned_rider_id === r.id &&
+      ['accepted','picked','on_the_way'].includes(o.status));
+    const hasGps = r.lat != null && r.lng != null;
+    const distBranch = hasGps ? distM(r.lat, r.lng, BRANCH.lat, BRANCH.lng) : null;
+    if (!mine.length) {
+      const back = distBranch == null ? null : Math.max(0, Math.round(etaLegMin(r.lat, r.lng, BRANCH.lat, BRANCH.lng) || 0));
+      return { rider: r, orders: 0, back_mins: back, ready_at: back == null ? null : t + back * 60000,
+        label: back == null ? 'فاضي · مفيش GPS' : back <= 2 ? '✅ جاهز في الفرع' : 'فاضي · راجع بعد ~' + back + ' دقيقة' };
+    }
+    const plan = routePlan(mine, r, orders);
+    const last = plan.filter(x => x.seq != null).pop();
+    const lastDest = last ? orderDest(last.order, orders) : null;
+    let back = null;
+    if (last && lastDest) back = Math.round((last.cum_mins || 0) +
+      (etaLegMin(lastDest.lat, lastDest.lng, BRANCH.lat, BRANCH.lng) || 0));
+    return { rider: r, orders: mine.length, back_mins: back,
+      ready_at: back == null ? null : t + back * 60000,
+      label: back == null ? 'معاه ' + mine.length + ' · الرجوع مش معروف (مفيش موقع عميل)'
+        : 'معاه ' + mine.length + ' · جاهز في الفرع بعد ~' + back + ' دقيقة' };
+  }).sort((a, b) => (a.back_mins == null ? 1e9 : a.back_mins) - (b.back_mins == null ? 1e9 : b.back_mins));
+}
+function orderStageTimes(o, atMs) {
+  if (!o || !o.created_at) return null;
+  const t = atMs || Date.now();
+  const end = o.delivered_at || o.cancelled_at || t;
+  const assignedAt = o.accepted_at || o.offered_at || null;
+  const seg = (a, b) => (a && b && b >= a) ? Math.round((b - a) / 60000) : null;
+  /* No kitchen-ready timestamp exists, so prep+pickup-wait stay one
+     honest segment instead of an invented split. */
+  const stages = [
+    { key: 'assign', label: 'انتظار إسناد', mins: seg(o.created_at, assignedAt || end), current: !assignedAt },
+    { key: 'kitchen', label: 'تحضير وانتظار استلام', mins: assignedAt ? seg(assignedAt, o.picked_at || end) : null, current: !!assignedAt && !o.picked_at },
+    { key: 'road', label: 'طريق الطيار', mins: o.picked_at ? seg(o.picked_at, end) : null, current: !!o.picked_at && !o.delivered_at },
+  ].filter(x => x.mins != null);
+  const bottleneck = stages.slice().sort((a, b) => b.mins - a.mins)[0] || null;
+  return { stages, total_mins: Math.max(0, Math.round((end - o.created_at) / 60000)),
+    bottleneck, label: stages.map(x => x.label + ' ' + x.mins + 'د').join(' · ') };
+}
+function stuckOrders(orders, atMs, settings) {
+  const t = atMs || Date.now();
+  const newLimit = Number((settings && settings.stuck_new_minutes) || 10);
+  const pickupLimit = Number((settings && settings.stuck_pickup_minutes) || 15);
+  const out = [];
+  (orders || []).forEach(o => {
+    const age = Math.round((t - (o.created_at || t)) / 60000);
+    if (['new','offered'].includes(o.status) && !o.assigned_rider_id && age >= newLimit)
+      out.push({ order: o, kind: 'no_rider', mins: age, label: 'من غير طيار من ' + age + ' دقيقة' });
+    else if (o.status === 'accepted' && o.accepted_at && !o.picked_at) {
+      const wait = Math.round((t - o.accepted_at) / 60000);
+      if (wait >= pickupLimit)
+        out.push({ order: o, kind: 'pickup_late', mins: wait, label: 'مسنود ولسه ما استلمش من ' + wait + ' دقيقة' });
+    } else if (o.status === 'offered' && o.offer_expires_at && t > o.offer_expires_at + 60000)
+      out.push({ order: o, kind: 'offer_expired', mins: age, label: 'العرض خلص ولسه معلّق من ' + age + ' دقيقة' });
+  });
+  return out.sort((a, b) => b.mins - a.mins);
+}
+function peakForecast(orders, atMs) {
+  const t = atMs || Date.now();
+  const next = new Date(t + 3600e3); const hour = next.getHours();
+  const todayKey = new Date(t).toDateString();
+  const byDay = new Map(); const zones = new Map();
+  (orders || []).forEach(o => {
+    if (!o.created_at) return;
+    const d = new Date(o.created_at);
+    if (d.toDateString() === todayKey || d.getHours() !== hour) return;
+    if (t - o.created_at > 14 * 86400e3) return;
+    const k = d.toDateString(); byDay.set(k, (byDay.get(k) || 0) + 1);
+    if (o.zone_name) zones.set(o.zone_name, (zones.get(o.zone_name) || 0) + 1);
+  });
+  const days = byDay.size;
+  const avg = days ? Math.round([...byDay.values()].reduce((a, b) => a + b, 0) / days * 10) / 10 : null;
+  const lastHour = (orders || []).filter(o => o.created_at > t - 3600e3 && o.created_at <= t).length;
+  const topZones = [...zones.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => x[0]);
+  return { hour, days, expected: avg, last_hour: lastHour, top_zones: topZones,
+    confidence: days >= 5 ? 'عالية' : days >= 2 ? 'متوسطة' : 'ضعيفة — بيانات أيام سابقة قليلة',
+    label: avg == null ? 'لسه مفيش بيانات أيام سابقة كفاية لتوقع الساعة الجاية'
+      : 'الساعة الجاية متوقع ~' + avg + ' أوردر (متوسط ' + days + ' يوم) · آخر ساعة دخل ' + lastHour };
+}
+
 function effectiveDistM(dist, accuracy) {
   const credit = Math.min(Math.max(Number(accuracy) || 0, 0), GPS_ACC_CREDIT_CAP_M);
   return Math.max(0, dist - credit);
@@ -349,6 +764,136 @@ function orderCodeMatches(o, q) {
 }
 
 function cashOf(o) { return Number(o.cash_collected != null ? o.cash_collected : (o.cash_to_collect || 0)); }
+
+/* ===== ONE intake gate (dispatcher policy, shared by dispatcher /
+   alerts / rider / manager — do not fork it): Talabat TMP 743016
+   delivery only; Deyafa Call centre / Mobile app / Menus / InstaShop
+   with delivery-service proof (feeder marker delivery_service=1, or
+   the channel/fee evidence the dispatcher already accepted).
+   Everything else — main 725719, pickup, tryorder, unmarked manual,
+   other channels — is blocked. ===== */
+const DEYAFA_CHANNELS = ['call_centre', 'mobile_app', 'menus', 'instashop'];
+function feedMarker(o) {
+  const m = String((o && o.notes) || '').match(/\[\[kansas-feed\s+channel=([a-z_]+)\s+delivery_service=([01])\]\]/);
+  return m ? { channel: m[1], delivery_service: m[2] === '1' } : null;
+}
+function normChannel(o) {
+  if (!o) return null;
+  if (o.source === 'talabat') return String(o.store_id || '') === '743016' ? 'talabat_tmp' : null;
+  const mk = feedMarker(o);
+  if (mk && DEYAFA_CHANNELS.includes(mk.channel)) return mk.channel;
+  const raw = String(o.channel || o.order_channel || '').toLowerCase().replace(/[\s-]+/g, '_');
+  if (DEYAFA_CHANNELS.includes(raw)) return raw;
+  return null;
+}
+function hasDeliveryService(o) {
+  const mk = feedMarker(o);
+  return !!((mk && mk.delivery_service) || o.has_delivery_service === true ||
+    o.delivery_service === true || Number(o.delivery_fee || 0) > 0 ||
+    Number(o.delivery_service_fee || 0) > 0);
+}
+function orderAllowed(o) {
+  if (!o) return false;
+  const ch = normChannel(o); if (!ch) return false;
+  if (ch === 'talabat_tmp')
+    return String(o.store_id || '') === '743016' && String(o.source_order_type || '') === 'delivery';
+  return hasDeliveryService(o) && String(o.source_order_type || 'delivery') === 'delivery';
+}
+/* Notes as humans may see them: the feeder marker never shows. */
+function cleanNotes(o) {
+  return String((o && o.notes) || '').replace(/\[\[kansas-feed[^\]]*\]\]\s*/g, '').trim();
+}
+/* Zone cleaning shared with the rider page (dispatcher rules): a zone
+   is shown only when it matches a real service-area pattern; OCR junk
+   (prices, menu items, person/street names) reads «منطقة غير مصنفة»,
+   never a misleading raw zone. */
+const UNCLASSIFIED_ZONE = 'منطقة غير مصنفة';
+function normalizeZoneName(v) {
+  let z = String(v || '').replace(/[\u200e\u200f]/g, '').replace(/\s+/g, ' ').trim().replace(/[،,;؛.]+$/, '').trim();
+  if ((z.match(/-/g) || []).length > 1) z = z.replace(/\s*-\s*\d+$/, '').trim();
+  z = z.replace('الهضبة الوسطى', 'الهضبة الوسطي').replace('الأكاديمية', 'الاكاديمية');
+  return z;
+}
+function zoneKey(v) {
+  return normalizeZoneName(v).toLowerCase()
+    .replace(/[ً-ٰٟ]/g, '').replace(/ـ/g, '')
+    .replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+function isTestZone(v) { return /^(اختبار|test)$/i.test(normalizeZoneName(v)) || /عنوان تجريبي/.test(String(v || '')); }
+const ZONE_JUNK_RE = /\b(EGP|offer|deal|meal|sandwich|sauce|fries|bucket|box|combo|burger|chicken|pcs|spicy|original|prepaid|not paid|deliver at|delivery fee|service fee|subtotal|discount|thanks|talabat|tijan|hero|wrap|cola|rice|slaw|ketchup|mayo|cheesy|krispy|crispy|nashville|korean|bbq|tuesday|family|solo|lunch|dinner|bucket)\b|طلبات|جنيه|سعر|خصم|إجمالي|اجمالي/i;
+const ZONE_AREA_KEYWORD_RE = /(كمبوند|كومباوند|هضبة|الهضبة|مساكن|أبراج|ابراج|الشطر|ميدان|حديقة|نادي|سنترال|معهد|أكاديمية|الاكاديمية|الأكاديمية|الأسمرات|الاسمرات|المفارق|النافورة|زهراء المعادي|قطامية|قطاميه|القطامية|حي\s|الحي\s)/;
+function isRealZoneName(v) {
+  const z = normalizeZoneName(v);
+  if (!z || z.length < 2 || z.length > 60 || isTestZone(z)) return false;
+  if (ZONE_JUNK_RE.test(z)) return false;
+  if (/[\[\]{}]|=>/.test(z)) return false;
+  if (/^[\d\s\-\/.,]+$/.test(z)) return false;
+  if (/\d+\.\d{2}/.test(z)) return false;
+  if (/^المقطم\s*-\s*[\u0600-\u06FF]/.test(z)) return true;
+  if (/^كانساس(\s|$)/.test(z) && /[\u0600-\u06FF]/.test(z)) return true;
+  if (/^(زهراء المعادي|المعادي|المقطم|القطامية|قطامية)$/.test(z)) return true;
+  if (/^(zahra\s+moktam|mokattam|maadi|katameya)$/i.test(z)) return true;
+  if (/[\u0600-\u06FF]/.test(z) && ZONE_AREA_KEYWORD_RE.test(z)) return true;
+  if (/\b(compound|residence|residences|gardens|heights|katta?meya|mokattam|maadi)\b/i.test(z) && /[A-Za-z]{3,}/.test(z)) return true;
+  return false;
+}
+function canonicalTalabatZone(text) {
+  const t = ' ' + String(text || '').replace(/\s+/g, ' ') + ' ';
+  const m = t.match(/المقطم(.{0,80}?)القاهرة/);
+  const b = m ? m[1] : t;
+  const has = (...ws) => ws.some(w => b.includes(w));
+  if (has('الاكاديمية', 'الأكاديمية')) return 'المقطم - الاكاديمية الحديثة';
+  if (has('الأسمرات', 'الاسمرات')) return 'المقطم - الأسمرات';
+  if (has('الهضبة') && has('الوسطي', 'الوسطى')) return 'المقطم - الهضبة الوسطي';
+  if (has('نادي', 'نادى') && has('سبورت', 'سبود', 'رسبورث')) return 'المقطم - نادي أيزي سبورت';
+  if (has('سنترال', 'سنتوال')) return 'المقطم - سنترال المقطم';
+  if (has('ميدان') && has('النافورة')) return 'المقطم - ميدان النافورة';
+  if (has('الاندلس', 'الأندلس')) return 'المقطم - حديقة الاندلس';
+  if (has('الجزيرة') && has('العالي')) return 'المقطم - معهد الجزيرة العالي';
+  if (has('المفارق')) return 'المقطم - المفارق';
+  if (has('مساكن') && has('العبد')) return 'المقطم - مساكن العبد';
+  if (has('البارون', 'البادون')) return 'المقطم - شارع البارون';
+  if (has('الهضبة')) return 'المقطم - الهضبة الوسطي';
+  return null;
+}
+const _zoneCache = new Map();
+function zoneOfOrder(o) {
+  const _zk = o ? (o.id || '') + '|' + (o.zone_name || '') + '|' + (o.address_text || '') : '';
+  if (_zk && _zoneCache.has(_zk)) return _zoneCache.get(_zk);
+  const _zv = zoneOfOrderRaw(o);
+  if (_zk) { if (_zoneCache.size > 3000) _zoneCache.clear(); _zoneCache.set(_zk, _zv); }
+  return _zv;
+}
+function zoneOfOrderRaw(o) {
+  if (isTestZone(o && o.zone_name) || /عنوان تجريبي/.test(String((o && o.address_text) || ''))) return UNCLASSIFIED_ZONE;
+  const explicit = normalizeZoneName(o && o.zone_name);
+  if (isRealZoneName(explicit)) return canonicalTalabatZone(explicit) || explicit;
+  const canon = canonicalTalabatZone(o && o.address_text);
+  if (canon) return canon;
+  const segments = String((o && o.address_text) || '').split(/[,،;؛\n]+/).map(normalizeZoneName).filter(Boolean);
+  const strong = segments.find(z => isRealZoneName(z) && (/^(المقطم\s*-|كانساس(\s|$))/.test(z)));
+  if (strong) return strong;
+  const area = segments.find(isRealZoneName);
+  return area || UNCLASSIFIED_ZONE;
+}
+/* Latest assignment reason for the rider currently on the order.
+   Entries carry rider_name beside rider_id (local ids differ per
+   device), so match by name when the id does not resolve here. */
+function assignmentReasonOf(o, riderName) {
+  if (!o || !Array.isArray(o.manual_log)) return null;
+  const rid = o.assigned_rider_id || o.offered_rider_id;
+  for (let i = o.manual_log.length - 1; i >= 0; i--) {
+    const e = o.manual_log[i];
+    if (!e || !['assigned', 'offered'].includes(e.step) || !e.reason) continue;
+    if (!e.rider_id && !e.rider_name) return e;
+    if (rid && e.rider_id === rid) return e;
+    if (riderName && e.rider_name && e.rider_name === riderName) return e;
+    if (!rid && e.rider_name) return e;
+  }
+  return null;
+}
+
 /* Cash SHORTAGE of a delivered cash order (gap fix: partial payment was
    recorded but flagged NOWHERE): the customer was supposed to hand over
    cash_to_collect; cash_collected is what actually arrived. > 0 = money
@@ -399,11 +944,11 @@ function seedState() {
     { id: 'r6', name: 'حسن علي',     phone: '01001234506', pin: '1234', app_version: '1.0', is_active: false, is_online: false, lat: 29.9600, lng: 31.2620, last_seen_at: t - 86400e3, last_offer_at: null },
   ];
   const orders = [
-    { id: 'o1', source: 'talabat', external_code: '743016-8811', customer_name: 'سارة محمود', customer_phone: '01112223334', address_text: 'الهضبة العليا، شارع ٩، عمارة ١٢، المقطم', zone_name: 'الهضبة العليا', items: [{ name: 'وجبة فرايد تشيكن ٣ قطع', qty: 1 }, { name: 'بطاطس كبيرة', qty: 2 }, { name: 'كولا', qty: 2 }], total: 385, is_cash: true,  cash_to_collect: 385, fee_manual: 35, status: 'delivered',  assigned_rider_id: 'r1', offered_rider_id: null, rejected_ids: [], offer_expires_at: null, offered_at: t - 2950e3, created_at: t - 3000e3, accepted_at: t - 2900e3, picked_at: t - 2700e3, delivered_at: t - 1800e3, cust_lat: 30.0120, cust_lng: 31.3020 },
-    { id: 'o2', source: 'talabat', external_code: '743016-8817', customer_name: 'محمد الشاذلي', customer_phone: '01009988776', address_text: 'الهضبة الوسطى، بجوار نادي المقطم', zone_name: 'الهضبة الوسطى', notes: 'عمارة ٤، الدور التاني، الشقة اللي جنب الأسانسير — الجرس بايظ، خبط على الباب', items: [{ name: 'ساندويتش زنجر', qty: 2 }, { name: 'بطاطس', qty: 1 }], total: 520, is_cash: false, cash_to_collect: 0, fee_manual: 30, status: 'on_the_way', assigned_rider_id: 'r2', offered_rider_id: null, rejected_ids: [], offer_expires_at: null, offered_at: t - 1450e3, created_at: t - 1500e3, accepted_at: t - 1400e3, picked_at: t - 1200e3, delivered_at: null, cust_lat: 30.0020, cust_lng: 31.2900 },
-    { id: 'o3', source: 'talabat', external_code: '743016-8821', customer_name: 'نورهان عادل', customer_phone: '01554433221', address_text: 'صبحي حسين، شارع الجامعة، المقطم', zone_name: 'صبحي حسين', notes: 'بجوار صيدلية العزبي — العميل هيقابل المندوب عند المدخل', items: [{ name: 'وجبة أطفال', qty: 1 }, { name: 'عصير برتقال', qty: 1 }], total: 265, is_cash: true, cash_to_collect: 265, fee_manual: null, status: 'accepted', assigned_rider_id: 'r3', offered_rider_id: null, rejected_ids: [], offer_expires_at: null, offered_at: t - 650e3, created_at: t - 700e3, accepted_at: t - 600e3, picked_at: null, delivered_at: null, cust_lat: 29.9900, cust_lng: 31.2780 },
-    { id: 'o4', source: 'talabat', external_code: '743016-8825', customer_name: 'خالد منصور', customer_phone: '01007766554', address_text: 'السبعين فدان، المقطم', zone_name: 'السبعين فدان', urgent: true, items: [{ name: 'برجر كانساس', qty: 1 }, { name: 'بطاطس', qty: 1 }, { name: 'كولا', qty: 1 }], total: 440, is_cash: true, cash_to_collect: 440, fee_manual: null, status: 'new', assigned_rider_id: null, offered_rider_id: null, rejected_ids: [], offer_expires_at: null, created_at: t - 120e3, accepted_at: null, picked_at: null, delivered_at: null, cust_lat: 30.0180, cust_lng: 31.3180 },
-    { id: 'o5', source: 'manual', external_code: '', customer_name: 'أستاذ رضوان (هوت لاين)', customer_phone: '01223344556', address_text: 'كورنيش المقطم، بجوار بنزينة مصر', zone_name: 'الكورنيش', items: [{ name: 'أرز بالفراخ', qty: 1 }], total: 310, is_cash: false, cash_to_collect: 0, fee_manual: null, status: 'new', assigned_rider_id: null, offered_rider_id: null, rejected_ids: [], offer_expires_at: null, created_at: t - 60e3, accepted_at: null, picked_at: null, delivered_at: null, cust_lat: 29.9820, cust_lng: 31.2690 },
+    { id: 'o1', source: 'talabat', store_id: '743016', source_order_type: 'delivery', external_code: '743016-8811', customer_name: 'سارة محمود', customer_phone: '01112223334', address_text: 'الهضبة العليا، شارع ٩، عمارة ١٢، المقطم', zone_name: 'الهضبة العليا', items: [{ name: 'وجبة فرايد تشيكن ٣ قطع', qty: 1 }, { name: 'بطاطس كبيرة', qty: 2 }, { name: 'كولا', qty: 2 }], total: 385, is_cash: true,  cash_to_collect: 385, fee_manual: 35, status: 'delivered',  assigned_rider_id: 'r1', offered_rider_id: null, rejected_ids: [], offer_expires_at: null, offered_at: t - 2950e3, created_at: t - 3000e3, accepted_at: t - 2900e3, picked_at: t - 2700e3, delivered_at: t - 1800e3, cust_lat: 30.0120, cust_lng: 31.3020 },
+    { id: 'o2', source: 'talabat', store_id: '743016', source_order_type: 'delivery', external_code: '743016-8817', customer_name: 'محمد الشاذلي', customer_phone: '01009988776', address_text: 'الهضبة الوسطى، بجوار نادي المقطم', zone_name: 'الهضبة الوسطى', notes: 'عمارة ٤، الدور التاني، الشقة اللي جنب الأسانسير — الجرس بايظ، خبط على الباب', items: [{ name: 'ساندويتش زنجر', qty: 2 }, { name: 'بطاطس', qty: 1 }], total: 520, is_cash: false, cash_to_collect: 0, fee_manual: 30, status: 'on_the_way', assigned_rider_id: 'r2', offered_rider_id: null, rejected_ids: [], offer_expires_at: null, offered_at: t - 1450e3, created_at: t - 1500e3, accepted_at: t - 1400e3, picked_at: t - 1200e3, delivered_at: null, cust_lat: 30.0020, cust_lng: 31.2900 },
+    { id: 'o3', source: 'talabat', store_id: '743016', source_order_type: 'delivery', external_code: '743016-8821', customer_name: 'نورهان عادل', customer_phone: '01554433221', address_text: 'صبحي حسين، شارع الجامعة، المقطم', zone_name: 'صبحي حسين', notes: 'بجوار صيدلية العزبي — العميل هيقابل المندوب عند المدخل', items: [{ name: 'وجبة أطفال', qty: 1 }, { name: 'عصير برتقال', qty: 1 }], total: 265, is_cash: true, cash_to_collect: 265, fee_manual: null, status: 'accepted', assigned_rider_id: 'r3', offered_rider_id: null, rejected_ids: [], offer_expires_at: null, offered_at: t - 650e3, created_at: t - 700e3, accepted_at: t - 600e3, picked_at: null, delivered_at: null, cust_lat: 29.9900, cust_lng: 31.2780 },
+    { id: 'o4', source: 'talabat', store_id: '743016', source_order_type: 'delivery', external_code: '743016-8825', customer_name: 'خالد منصور', customer_phone: '01007766554', address_text: 'السبعين فدان، المقطم', zone_name: 'السبعين فدان', urgent: true, items: [{ name: 'برجر كانساس', qty: 1 }, { name: 'بطاطس', qty: 1 }, { name: 'كولا', qty: 1 }], total: 440, is_cash: true, cash_to_collect: 440, fee_manual: null, status: 'new', assigned_rider_id: null, offered_rider_id: null, rejected_ids: [], offer_expires_at: null, created_at: t - 120e3, accepted_at: null, picked_at: null, delivered_at: null, cust_lat: 30.0180, cust_lng: 31.3180 },
+    { id: 'o5', source: 'manual', source_order_type: 'delivery', external_code: '', notes: '[[kansas-feed channel=call_centre delivery_service=1]]', customer_name: 'أستاذ رضوان (هوت لاين)', customer_phone: '01223344556', address_text: 'كورنيش المقطم، بجوار بنزينة مصر', zone_name: 'الكورنيش', items: [{ name: 'أرز بالفراخ', qty: 1 }], total: 310, is_cash: false, cash_to_collect: 0, fee_manual: null, status: 'new', assigned_rider_id: null, offered_rider_id: null, rejected_ids: [], offer_expires_at: null, created_at: t - 60e3, accepted_at: null, picked_at: null, delivered_at: null, cust_lat: 29.9820, cust_lng: 31.2690 },
   ];
   return { demoSeed: true, riders, orders, activity: [], archive: [], sos: null, settings: { offer_timeout_sec: OFFER_TIMEOUT_SEC, branch_fence_m: BRANCH_FENCE_M, customer_fence_m: CUSTOMER_FENCE_M, fleet_control: false, target_minutes: 45, cooling_minutes: 15, intake_paused: false, feed_ok: true, latest_version: '1.1', update_mandatory: true, update_notes: 'أقفال الموقع عند الاستلام والتسليم + إصلاحات في تتبع الرحلة والأداء' } };
 }
@@ -473,13 +1018,94 @@ const Tayyar = {
       ACTIVE_STATUSES.includes(o.status) &&
       (o.assigned_rider_id === riderId || o.offered_rider_id === riderId));
   },
+  /* Nearest-rider ranking (2026-12-17): a new order must be picked up
+     at the branch first, so distance is rider -> branch, plus a load
+     penalty per active order (2.5 km each) so one nearby rider is not
+     buried while others idle. Stale GPS (>10 min) and missing GPS are
+     penalised, never trusted as "nearest". Fairness tie-break stays
+     oldest last_offer_at (round-robin memory). */
+  rankRiders(order, pool) {
+    const rejected = (order && order.rejected_ids) || [];
+    let cands = (pool || this.state.riders).filter(r =>
+      r.is_active && r.is_online && !rejected.includes(r.id));
+    const onShift = cands.filter(r => r.on_shift);
+    if (onShift.length) cands = onShift;
+    return cands.map(r => {
+      const load = this.activeOrdersOf(r.id).length;
+      const hasGps = r.lat != null && r.lng != null;
+      const fresh = hasGps && r.last_seen_at && (Date.now() - r.last_seen_at) <= 10 * 60000;
+      const dist = hasGps ? distM(r.lat, r.lng, BRANCH.lat, BRANCH.lng) : null;
+      const work = riderWorkload(r.id, this.state.orders);
+      /* Fairness (feature 4): today's km + hard trips count too, capped
+         so a truly nearer free rider still wins. */
+      const fairness = Math.min(work.km, 60) * 40 + Math.min(work.hard, 6) * 300;
+      const score = (dist == null ? 30000 : dist + (fresh ? 0 : 15000)) + load * 2500 + fairness;
+      return { rider: r, dist_m: dist, load, fresh: !!fresh, score, work };
+    }).sort((a, b) => (a.score - b.score) ||
+      ((a.rider.last_offer_at || 0) - (b.rider.last_offer_at || 0)));
+  },
+  /* Written assignment reason (Tarek 2026-12-17): «ليه اخترنا الطيار
+     ده» must be readable on the order, not only in a vanishing toast.
+     The reason is computed BEFORE the assignment from the same ranking
+     inputs (distance to branch, current load, GPS freshness, rank) and
+     stored in manual_log, which the live layer already syncs. Manual
+     choice is labelled manual — never dressed up as «nearest» unless
+     the rider really ranked first. */
+  assignmentReason(order, riderId, opts) {
+    opts = opts || {};
+    if (opts.reason) return String(opts.reason);
+    const ranked = opts.ranked || this.rankRiders(order, opts.pool);
+    const idx = ranked.findIndex(x => x.rider.id === riderId);
+    let entry = idx >= 0 ? ranked[idx] : null;
+    if (!entry) {
+      const r = this.riderById(riderId);
+      if (!r) return 'اختيار يدوي';
+      const hasGps = r.lat != null && r.lng != null;
+      entry = {
+        rider: r,
+        dist_m: hasGps ? distM(r.lat, r.lng, BRANCH.lat, BRANCH.lng) : null,
+        load: this.activeOrdersOf(r.id).length,
+        fresh: !!(hasGps && r.last_seen_at && (Date.now() - r.last_seen_at) <= 10 * 60000),
+      };
+    }
+    /* Load BEFORE this order joins the rider: rankRiders counts an
+       order already offered/assigned to the same rider. */
+    let loadBefore = entry.load;
+    if (order && (order.assigned_rider_id === riderId || order.offered_rider_id === riderId) &&
+        ACTIVE_STATUSES.includes(order.status)) loadBefore = Math.max(0, loadBefore - 1);
+    const fmtD = m => m == null ? 'مفيش GPS' : (m < 1000 ? Math.round(m) + ' م' : (m / 1000).toFixed(1) + ' كم');
+    const parts = [];
+    if (opts.mode === 'auto_nearest') parts.push('الأقرب للمطعم بعد حساب الحمل');
+    else if (opts.mode === 'bundle') parts.push('تجميع نفس الاتجاه');
+    else if (opts.mode === 'auto_offer') parts.push('عرض تلقائي على الأقرب للمطعم بعد حساب الحمل');
+    else parts.push(opts.by === 'fleet-manager' ? 'اختيار يدوي من مدير الطيارين' : 'اختيار يدوي من الديسبتشر');
+    if (idx >= 0) parts.push('ترتيبه #' + (idx + 1) + ' من ' + ranked.length);
+    parts.push(entry.dist_m == null ? 'مفيش GPS' : fmtD(entry.dist_m) + ' من المطعم' + (entry.fresh ? ' · GPS حديث' : ' · GPS قديم'));
+    parts.push(loadBefore === 0 ? 'فاضي قبل الإسناد' : 'معاه ' + loadBefore + ' أوردر جاري قبل الإسناد');
+    if (entry.work && entry.work.trips) parts.push('شغل النهاردة ' + entry.work.km + ' كم / ' + entry.work.trips + ' مشوار' + (entry.work.hard ? ' (' + entry.work.hard + ' بعيد)' : ''));
+    if (opts.extra) parts.push(String(opts.extra));
+    return parts.join(' · ');
+  },
+  recordAssignmentReason(order, riderId, opts) {
+    opts = opts || {};
+    const reason = this.assignmentReason(order, riderId, opts);
+    if (!Array.isArray(order.manual_log)) order.manual_log = [];
+    const _rr = this.riderById(riderId);
+    order.manual_log.push({
+      step: opts.step || 'assigned', by: opts.by || 'dispatcher', at: now(),
+      rider_id: riderId, rider_name: _rr ? _rr.name : (opts.rider_name || null),
+      mode: opts.mode || 'manual', reason,
+    });
+    if (!Array.isArray(this.state.activity)) this.state.activity = [];
+    this.state.activity.unshift({
+      type: 'assignment', order_id: order.id, to: riderId,
+      mode: opts.mode || 'manual', reason, by: opts.by || 'dispatcher', at: now(),
+    });
+    return reason;
+  },
   pickNextRider(order) {
-    const cands = this.state.riders.filter(r =>
-      r.is_active && r.is_online && !order.rejected_ids.includes(r.id));
-    cands.sort((a, b) =>
-      (this.activeOrdersOf(a.id).length - this.activeOrdersOf(b.id).length) ||
-      ((a.last_offer_at || 0) - (b.last_offer_at || 0)));
-    return cands[0] || null;
+    const ranked = this.rankRiders(order);
+    return ranked.length ? ranked[0].rider : null;
   },
   offerNext(order) {
     // LIVE mode: Talabat feed orders are offered ONLY by the backend.
@@ -488,6 +1114,7 @@ const Tayyar = {
     if (this.state.settings.intake_paused) { order.status = 'new'; order.offered_rider_id = null; order.offer_expires_at = null; return null; }
     const rider = this.pickNextRider(order);
     if (!rider) { order.status = 'new'; order.offered_rider_id = null; order.offer_expires_at = null; return null; }
+    this.recordAssignmentReason(order, rider.id, { mode: 'auto_offer', step: 'offered', by: 'auto' });
     order.status = 'offered';
     order.offered_rider_id = rider.id;
     if (!order.offered_at) order.offered_at = now(); // stage timestamp: first offer
@@ -592,7 +1219,7 @@ const Tayyar = {
     const list = (this.state.openingDebts || []).filter(d => d.rider_id === riderId);
     if (!list.length) return 0;
     const settledAt = r ? (r.cash_settled_at || 0) : 0;
-    return list.filter(d => settledAt < (d.at || 0)).reduce((s, d) => s + Number(d.amount || 0), 0);
+    return list.filter(d => settledAt <= (d.at || 0)).reduce((s, d) => s + Number(d.amount || 0), 0);
   },
   /* Pre-close checklist (gap fix #33): what a careful dispatcher must
      see BEFORE closing — active orders still out, and riders still
@@ -709,7 +1336,7 @@ const Tayyar = {
   acceptOffer(orderId, riderId) {
     const o = this.orderById(orderId);
     if (!o || o.status !== 'offered' || o.offered_rider_id !== riderId) return false;
-    o.status = 'accepted'; o.assigned_rider_id = riderId;
+    o.status = 'accepted'; o.assigned_rider_id = riderId; o.offered_rider_id = null;
     o.accepted_at = now(); o.offer_expires_at = null;
     this.save(); return true;
   },
@@ -720,12 +1347,20 @@ const Tayyar = {
     o.offered_rider_id = null; o.offer_expires_at = null; o.status = 'new';
     this.offerNext(o); this.save();
   },
-  assignManual(orderId, riderId) {
-    const o = this.orderById(orderId); if (!o) return;
+  assignManual(orderId, riderId, opts) {
+    const o = this.orderById(orderId); if (!o) return null;
+    const targetRider = this.riderById(riderId);
+    if (!targetRider || !targetRider.is_active) return null;
+    if (['delivered', 'cancelled', 'returned'].includes(o.status)) return null;
+    opts = opts || {};
+    /* Reason first, while distance/load/rank still describe the moment
+       of choice; it is stored on the order (manual_log) and returned
+       for the toast. */
+    const reason = this.recordAssignmentReason(o, riderId, opts);
     // formal transfer («نقل لمندوب تاني» / rescue): log when the order changes hands
     if (o.assigned_rider_id && o.assigned_rider_id !== riderId) {
       if (!Array.isArray(this.state.activity)) this.state.activity = [];
-      this.state.activity.unshift({ type: 'transfer', order_id: orderId, from: o.assigned_rider_id, to: riderId, at: now() });
+      this.state.activity.unshift({ type: 'transfer', order_id: orderId, from: o.assigned_rider_id, to: riderId, reason, at: now() });
     }
     /* STAGE-PRESERVING transfer (gap fix #1): an order that is already
        picked / on_the_way KEEPS its status, picked_at and accepted_at —
@@ -742,6 +1377,7 @@ const Tayyar = {
     }
     const r = this.riderById(riderId); if (r) r.last_offer_at = now();
     this.save();
+    return reason;
   },
   /* Geofence check for a step. Returns { ok, dist (raw m), effDist (m after
      the capped GPS-accuracy credit — what ok is judged on), radius (m),
@@ -770,6 +1406,9 @@ const Tayyar = {
   },
   advance(orderId, next) {
     const o = this.orderById(orderId); if (!o) return false;
+    if (!o.assigned_rider_id) return false;
+    const allowed = { accepted: ['picked', 'on_the_way'], picked: ['on_the_way'], on_the_way: ['delivered'] };
+    if (!(allowed[o.status] || []).includes(next)) return false;
     // geofence lock: pickup/delivery steps are refused outside the fence
     if ((next === 'picked' || next === 'delivered') && !this.fenceFor(o, next).ok) return false;
     o.status = next;
@@ -778,10 +1417,26 @@ const Tayyar = {
     this.save();
     return true;
   },
+  /* Auto-arrival (feature 3): the rider page stamps arrival the moment
+     the geofence is entered (dwell-checked there). Branch arrival also
+     walks accepted -> picked ONLY via the rider's own tap — arrival
+     alone never marks picked/delivered, because cash handover is a
+     human act. Deduped per kind; syncs via manual_log. */
+  recordArrival(orderId, kind, dist) {
+    const o = this.orderById(orderId); if (!o) return false;
+    if (!['accepted', 'picked', 'on_the_way'].includes(o.status)) return false;
+    if (!['branch', 'customer'].includes(kind)) return false;
+    if (arrivalOf(o, kind)) return false;
+    if (!Array.isArray(o.manual_log)) o.manual_log = [];
+    o.manual_log.push({ type: 'arrival', kind, by: 'geofence', at: now(),
+      dist_m: dist != null && isFinite(dist) ? Math.round(dist) : null });
+    this.save();
+    return true;
+  },
   /* Dispatcher override: completes the current step despite the fence and
      LOGS { step, reason, by, at } on the order — work never deadlocks. */
   overrideAdvance(orderId, reason) {
-    const o = this.orderById(orderId); if (!o) return false;
+    const o = this.orderById(orderId); if (!o || !o.assigned_rider_id) return false;
     const next = { accepted: 'picked', picked: 'on_the_way', on_the_way: 'delivered' }[o.status];
     if (!next) return false;
     if (!Array.isArray(o.overrides)) o.overrides = [];
@@ -818,6 +1473,10 @@ const Tayyar = {
     opts = opts || {};
     const o = this.orderById(orderId); if (!o) return false;
     const next = this.manualNext(o); if (!next) return false;
+    /* «مكتمل لازم مندوب»: from 'new' with nobody assigned/offered there
+       is no accepted state to walk into — stay new until thrown. */
+    if (next === 'accepted' && o.status === 'new' && !o.assigned_rider_id && !o.offered_rider_id) return false;
+    if (['picked', 'on_the_way', 'delivered'].includes(next) && !o.assigned_rider_id && o.status !== 'offered') return false;
     if (!Array.isArray(o.manual_log)) o.manual_log = [];
     const entry = { step: next, by: 'dispatcher-manual', at: now(), reason: String(opts.reason || 'بدون سبب') };
     if (next === 'accepted' && o.status === 'offered') {
@@ -847,7 +1506,7 @@ const Tayyar = {
     this.save();
     return true;
   },
-  cancelOrder(orderId) { const o = this.orderById(orderId); if (o) { o.status = 'cancelled'; o.offered_rider_id = null; this.save(); } },
+  cancelOrder(orderId) { const o = this.orderById(orderId); if (!o || ['delivered', 'cancelled', 'returned'].includes(o.status)) return false; o.status = 'cancelled'; o.offered_rider_id = null; o.offer_expires_at = null; o.cancelled_at = now(); this.save(); return true; },
   /* Door flow (SCENARIOS ٥-١ — gap fix): the rider at the customer's
      door starts the wait timer («أنا عند الباب»); the dispatcher board
      shows the wait live (red after 5 minutes) and the documented call
@@ -958,11 +1617,15 @@ const Tayyar = {
      OPEN rider apps see the bump live on their next sync/render — no
      reload needed. Production design (manifest + APK + version floor)
      is in SPEC.md. */
-  setLatestVersion(version, mandatory, notes) {
+  setLatestVersion(version, mandatory, notes, apkUrl) {
     const v = String(version || '').trim(); if (!v) return false;
     this.state.settings.latest_version = v;
     this.state.settings.update_mandatory = !!mandatory;
     if (notes != null) this.state.settings.update_notes = String(notes);
+    /* apk_url travels WITH latest_version (never one without the
+       other); omitted/empty keeps the previously published link. */
+    const apk = (apkUrl && typeof apkUrl === 'object') ? apkUrl.apk_url : apkUrl;
+    if (apk != null && String(apk).trim()) this.state.settings.apk_url = String(apk).trim();
     if (!Array.isArray(this.state.activity)) this.state.activity = [];
     this.state.activity.unshift({ type: 'app_version', version: v, mandatory: !!mandatory, by: 'dispatcher', at: now() });
     this.save();
@@ -983,19 +1646,81 @@ const Tayyar = {
      evidence for no-answer disputes (order evidence record). Contact
      type is 'call' by default; the rider's WhatsApp button logs
      type 'whatsapp' into the same trail. */
-  logCall(orderId, by, type) {
+  logCall(orderId, by, type, outcome) {
     const o = this.orderById(orderId); if (!o) return;
     if (!Array.isArray(o.calls)) o.calls = [];
-    o.calls.push({ at: now(), by: by || 'dispatcher', type: type || 'call' });
+    const entry = { at: now(), by: by || 'dispatcher', type: type || 'call' };
+    if (outcome) entry.outcome = outcome;
+    o.calls.push(entry);
+    o.no_answer_count = noAnswerCountOf(o.calls);
     this.save();
+    return noAnswerProtocol(o);
+  },
+  /* No-answer protocol step: record the outcome of a contact attempt.
+     Starting the protocol also stamps door-wait when the rider is
+     already on the way, so wait time is evidence, not memory. */
+  logCallOutcome(orderId, outcome, by, type) {
+    const o = this.orderById(orderId); if (!o) return null;
+    if (['delivered', 'cancelled', 'returned'].includes(o.status)) return null;
+    if (o.status === 'on_the_way' && !o.door_wait_since &&
+        NO_ANSWER_OUTCOMES.includes(outcome))
+      o.door_wait_since = now();
+    return this.logCall(orderId, by, type || 'call', outcome);
+  },
+  /* Tracking link for ANY dispatcher order (Tarek 2026-12-17): minting
+     a new token revokes the previous link. Returns the token; the
+     dispatcher builds track.html?o=<uuid>&t=<token>. */
+  mintTrackingLink(orderId, by) {
+    const o = this.orderById(orderId); if (!o) return null;
+    if (!Array.isArray(o.manual_log)) o.manual_log = [];
+    const token = makeTrackingToken();
+    o.manual_log.push({ type: 'tracking_link', token, by: by || 'dispatcher', at: now() });
+    this.save();
+    return token;
+  },
+  /* Replay trail: throttled rider positions while the order is with
+     him (every >=45s AND >=40m, cap 300 points) in manual_log, so the
+     trail syncs like every other order evidence. */
+  recordTrailPoint(orderId, lat, lng, atMs) {
+    const o = this.orderById(orderId); if (!o) return false;
+    if (!['accepted', 'picked', 'on_the_way'].includes(o.status)) return false;
+    if (lat == null || lng == null || !isFinite(Number(lat)) || !isFinite(Number(lng))) return false;
+    if (!Array.isArray(o.manual_log)) o.manual_log = [];
+    const t = atMs || now();
+    const trail = o.manual_log.filter(e => e && e.type === 'trail');
+    const last = trail[trail.length - 1];
+    if (last && t - last.at < 45000) return false;
+    if (last && distM(Number(lat), Number(lng), last.lat, last.lng) < 40 && t - last.at < 180000) return false;
+    o.manual_log.push({ type: 'trail', at: t, lat: Number(lat), lng: Number(lng),
+                        rider_id: o.assigned_rider_id || null });
+    const excess = o.manual_log.filter(e => e && e.type === 'trail').length - 300;
+    if (excess > 0) {
+      let drop = excess;
+      o.manual_log = o.manual_log.filter(e => !(e && e.type === 'trail' && drop-- > 0));
+    }
+    this.save();
+    return true;
   },
   /* Cash actually in the rider's pocket right now: today's collected cash
      minus what he already handed over at a settlement confirm. */
+  cashSettledMark(o) {
+    return (o.manual_log || []).some(e => e && e.type === 'cash_settled');
+  },
+  cashHeldOrders(riderId) {
+    const r = this.riderById(riderId); if (!r) return [];
+    /* Money ledger, not a day window: unsettled cash survives the 09:00
+       dispatcher-day rollover. Once order-level settlement marks exist
+       they are the truth (a late-syncing delivery is unmarked and still
+       due); before that, the legacy watermark covers old settlements. */
+    const mine = this.state.orders.filter(o => o.assigned_rider_id === riderId &&
+      o.status === 'delivered' && o.is_cash);
+    const marksExist = mine.some(o => this.cashSettledMark(o)) ||
+      (this.state.activity || []).some(a => a && a.type === 'settlement' && a.rider_id === riderId);
+    return mine.filter(o => !this.cashSettledMark(o) &&
+      (marksExist || (o.delivered_at || 0) > (r.cash_settled_at || 0)));
+  },
   cashHeld(riderId) {
-    const r = this.riderById(riderId); if (!r) return 0;
-    const since = Math.max(dayStartMs(), r.cash_settled_at || 0);
-    return this.state.orders.filter(o => o.assigned_rider_id === riderId && o.status === 'delivered' && o.is_cash && (o.delivered_at || 0) > since)
-      .reduce((s, o) => s + cashOf(o), 0);
+    return this.cashHeldOrders(riderId).reduce((s, o) => s + cashOf(o), 0);
   },
   /* Shift presence: «بدء الشيفت» only inside the branch geofence.
      «إنهاء الشيفت» is blocked by undelivered orders; unsettled cash forces
@@ -1016,11 +1741,13 @@ const Tayyar = {
      live layer turns into a riders_app_settlements row. */
   settleRider(riderId, received, by) {
     const r = this.riderById(riderId); if (!r) return null;
+    if (received != null && received !== '' && (!isFinite(Number(received)) || Number(received) < 0)) return null;
     const st = r.on_shift ? this.shiftSummary(riderId) : this.settlement(riderId);
     const debt = this.openingDebt(riderId);
     const expected = Math.round((this.cashHeld(riderId) + debt) * 100) / 100;
-    const got = (received == null || received === '') ? expected : Math.max(0, Number(received) || 0);
+    const got = (received == null || received === '') ? Math.max(0, expected) : Math.max(0, Number(received) || 0);
     const shortage = Math.round(Math.max(0, expected - got) * 100) / 100;
+    const balance = Math.round((expected - got) * 100) / 100; // + shortage, - credit owed to rider
     const entry = { type: 'settlement', rider_id: riderId, delivered: st.delivered, fees: st.fees,
       cash: expected, received: got, shortage: shortage, by: by || 'dispatcher', at: now() };
     if (!Array.isArray(this.state.activity)) this.state.activity = [];
@@ -1029,12 +1756,21 @@ const Tayyar = {
     /* debts recorded at or before this settlement are covered by it;
        a partial remainder re-enters below as a fresh named debt */
     this.state.openingDebts = (this.state.openingDebts || []).filter(d => !(d.rider_id === riderId && (d.at || 0) <= entry.at));
-    if (shortage > 0) this.state.openingDebts.push({ rider_id: riderId, name: r.name, amount: shortage, at: entry.at, partial: true });
+    if (balance !== 0) this.state.openingDebts.push({ rider_id: riderId, name: r.name, amount: balance, at: entry.at, partial: true });
+    /* Mark every cash order this settlement covered (incl. legacy
+       watermark-covered ones) so late-syncing deliveries stay due. */
+    this.state.orders.filter(o => o.assigned_rider_id === riderId && o.status === 'delivered' &&
+      o.is_cash && (o.delivered_at || 0) <= entry.at && !this.cashSettledMark(o))
+      .forEach(o => { if (!Array.isArray(o.manual_log)) o.manual_log = [];
+        o.manual_log.push({ type: 'cash_settled', at: entry.at, by: by || 'dispatcher' }); });
     this.save();
     return entry;
   },
   endShift(riderId, settle) {
     const r = this.riderById(riderId); if (!r) return { ok: false, reason: 'no_rider' };
+    if (settle && typeof settle === 'object' && settle.received != null && settle.received !== '' &&
+        (!isFinite(Number(settle.received)) || Number(settle.received) < 0))
+      return { ok: false, reason: 'invalid_received' };
     const active = this.activeOrdersOf(riderId);
     if (active.length) return { ok: false, reason: 'active_orders', count: active.length };
     const st = this.shiftSummary(riderId);
@@ -1089,6 +1825,8 @@ const Tayyar = {
     return o;
   },
   addRider(name, phone, pin, by) {
+    const normPhone = v => String(v || '').replace(/\D/g, '');
+    if (!name || !phone || this.state.riders.some(x => normPhone(x.phone) === normPhone(phone))) return null;
     const r = { id: uid('r'), name, phone, pin: pin || '1234', is_active: true, is_online: false,
       lat: BRANCH.lat + 0.005, lng: BRANCH.lng + 0.005, last_seen_at: now(), last_offer_at: null, gps_accuracy: 15, online_since: null, app_version: this.state.settings.latest_version || '1.0' };
     this.state.riders.push(r);
@@ -1308,6 +2046,7 @@ Tayyar.load();
       on_shift: !!r.on_shift,
       shift_started_at: ms(r.shift_started_at), online_since: ms(r.online_since),
       lat: r.last_lat, lng: r.last_lng, gps_accuracy: r.gps_accuracy,
+      battery_pct: r.battery_pct != null ? Number(r.battery_pct) : null, battery_charging: !!r.battery_charging,
       last_seen_at: ms(r.last_seen_at), last_offer_at: ms(r.last_offer_at),
       /* gap fix #4: force-logout must ROUND-TRIP — the engine sets it,
          the native app checks it on session restore; without this line
@@ -1355,13 +2094,14 @@ Tayyar.load();
       cancel_reason: o.cancel_reason || '',
       delivered_lat: o.delivered_lat != null ? Number(o.delivered_lat) : null,
       delivered_lng: o.delivered_lng != null ? Number(o.delivered_lng) : null,
-      no_answer_count: calls.filter(function (c) { return c && c.outcome === 'no_answer'; }).length
+      no_answer_count: (typeof noAnswerCountOf === 'function') ? noAnswerCountOf(calls)
+        : calls.filter(function (c) { return c && ['no_answer', 'busy', 'closed', 'whatsapp_no_reply'].indexOf(c.outcome) >= 0; }).length
     };
   }
   function orderToDb(o) {
     return {
       source: o.source || 'manual', external_code: o.external_code || null,
-      store_id: o.source === 'talabat' ? '743016' : (o.source === 'tryorder' ? 'tryorder' : (o.store_id || null)),
+      store_id: o.source === 'tryorder' ? 'tryorder' : (o.store_id || null), /* never relabel a row as TMP */
       source_order_type: o.source === 'tryorder' ? 'delivery' : (o.source_order_type || null),
       customer_name: o.customer_name || '', customer_phone: o.customer_phone || '',
       address_text: o.address_text || '', zone_name: o.zone_name || null,
@@ -1381,6 +2121,30 @@ Tayyar.load();
      the live state — demo data can never cross into the backend. */
   var hydrated = false;
   var lastFeedStamp = null, lastFeedStampAt = 0;
+  /* Feed death is a function of heartbeat AGE, not of new data: when
+     the watcher dies the settings row stops changing, so a hash-equal
+     poll must still flip feed_ok/tryorder_feed_ok (and expire a stale
+     fleet grant) as the heartbeat ages past its window. Returns true
+     when anything changed. */
+  function recomputeFeedHealth(settings, nowMs) {
+    if (!settings) return false;
+    var t = nowMs || Date.now(), changed = false;
+    var fs = settings.feed_status || null;
+    var feedOk = !!(fs && fs.state === 'OK' && fs.epoch && (t / 1000 - fs.epoch) < 120);
+    if (settings.feed_stamp && lastFeedStampAt)
+      feedOk = !!(fs && fs.state === 'OK' && (t - lastFeedStampAt) < 120000);
+    if (!!settings.feed_ok !== feedOk) { settings.feed_ok = feedOk; changed = true; }
+    var tfs = settings.tryorder_feed_status || null;
+    var tryOk = !!(tfs && tfs.state === 'OK' && tfs.epoch && (t / 1000 - tfs.epoch) < 120);
+    if (!!settings.tryorder_feed_ok !== tryOk) { settings.tryorder_feed_ok = tryOk; changed = true; }
+    if (settings.fleet_control && settings.fleet_control_at &&
+        t - settings.fleet_control_at > (settings.fleet_grant_hours || 12) * 3600e3) {
+      settings.fleet_control = false;
+      settings.fleet_control_expired = true;
+      changed = true;
+    }
+    return changed;
+  }
   function buildState(data) {
     var S = {}; // settings text map
     var SU = {}; // settings server stamps (updated_at, post-migration)
@@ -1405,9 +2169,13 @@ Tayyar.load();
       });
     }
     var settings = Object.assign({}, prev.settings || {});
+    /* a successful build IS proof the backend answered: stale/down
+       flags from an earlier failed fetch must not stick forever. */
+    delete settings.backend_down; delete settings.stale; delete settings.stale_since;
     settings.fleet_control = S.fleet_control === 'true';
     settings.intake_paused = S.intake_paused === 'true';
     if (S.latest_version) settings.latest_version = S.latest_version;
+    if (S.apk_url) settings.apk_url = S.apk_url;
     if (S.update_mandatory != null) settings.update_mandatory = S.update_mandatory === 'true';
     if (S.update_notes) settings.update_notes = S.update_notes;
     /* manager manifest + lock (gap round B): the manager shell's native
@@ -1536,7 +2304,7 @@ Tayyar.load();
      explicit list is rejected (a missing column must never break
      hydration or drop the app into demo mode). */
   var ordersColsOk = true;
-  var RIDER_COLS = 'id,name,phone,pin,app_version,is_active,is_online,on_shift,shift_started_at,online_since,last_lat,last_lng,gps_accuracy,last_seen_at,last_offer_at,force_logout_at,cash_settled_at,cash_settled_amount,shift_ended_at';
+  var RIDER_COLS = 'id,name,phone,pin,app_version,is_active,is_online,on_shift,shift_started_at,online_since,last_lat,last_lng,gps_accuracy,battery_pct,battery_charging,last_seen_at,last_offer_at,force_logout_at,cash_settled_at,cash_settled_amount,shift_ended_at';
   var ORDER_COLS = 'id,source,external_code,store_id,source_order_type,customer_name,customer_phone,address_text,zone_name,notes,urgent,items,total,is_cash,cash_to_collect,cash_collected,fee_manual,status,assigned_rider_id,offered_rider_id,rejected_ids,offer_expires_at,created_at,offered_at,accepted_at,picked_at,delivered_at,cust_lat,cust_lng,calls,overrides,manual_log,manually_closed,closed_at,problem_reports,cancel_reason,delivered_lat,delivered_lng,door_wait_since,returned_at';
   function fetchOrders(since) {
     var cols = ordersColsOk ? ORDER_COLS : '*';
@@ -1558,11 +2326,22 @@ Tayyar.load();
         throw e;
       });
   }
+  /* battery columns arrive with rider_health_migration.sql; pre-migration
+     DBs reject them — fall back to select=* for the session. */
+  var ridersColsOk = true;
+  function fetchRiders() {
+    var cols = ridersColsOk ? RIDER_COLS : '*';
+    return api('GET', 'riders_app_riders?select=' + cols + '&order=created_at.asc')
+      .catch(function (e) {
+        if (ridersColsOk) { ridersColsOk = false; return fetchRiders(); }
+        throw e;
+      });
+  }
   function fetchAll() {
     var since = new Date(Date.now() - 2 * 86400e3).toISOString();
     var dayStartIso = new Date(dayStartMs()).toISOString();
     return Promise.all([
-      api('GET', 'riders_app_riders?select=' + RIDER_COLS + '&order=created_at.asc'),
+      fetchRiders(),
       fetchOrders(since),
       fetchSettings(),
       api('GET', 'riders_app_day_archives?select=*&order=closed_at.desc&limit=14'),
@@ -1670,6 +2449,12 @@ Tayyar.load();
       patch.cash_settled_amount = r.cash_settled_amount != null ? r.cash_settled_amount : null;
     }
     if (r.shift_started_at !== old.shift_started_at) patch.shift_started_at = iso(r.shift_started_at);
+    if ((r.app_version || null) !== (old.app_version || null)) patch.app_version = r.app_version || null;
+    if ((r.last_offer_at || null) !== (old.last_offer_at || null)) patch.last_offer_at = iso(r.last_offer_at);
+    if ((r.shift_ended_at || null) !== (old.shift_ended_at || null)) patch.shift_ended_at = iso(r.shift_ended_at);
+    if (ridersColsOk && (r.gps_accuracy != null ? r.gps_accuracy : null) !== (old.gps_accuracy != null ? old.gps_accuracy : null)) patch.gps_accuracy = r.gps_accuracy;
+    if (ridersColsOk && (r.battery_pct != null ? r.battery_pct : null) !== (old.battery_pct != null ? old.battery_pct : null)) patch.battery_pct = r.battery_pct;
+    if (ridersColsOk && !!r.battery_charging !== !!old.battery_charging) patch.battery_charging = !!r.battery_charging;
     if ((r.lat != null && Math.abs((r.lat || 0) - (old.lat || 0)) > 0.00005) || (r.lng != null && Math.abs((r.lng || 0) - (old.lng || 0)) > 0.00005)) {
       patch.last_lat = r.lat; patch.last_lng = r.lng; patch.last_seen_at = new Date().toISOString();
     }
@@ -1677,8 +2462,20 @@ Tayyar.load();
   }
   function orderTransition(o, old) {
     if (!old) return null;
-    if (old.status === 'offered' && o.status === 'accepted' && o.assigned_rider_id) return 'accept';
-    if (old.status === 'offered' && o.status === 'new' && (o.rejected_ids || []).length > (old.rejected_ids || []).length) return 'reject';
+    /* a manual_log change (assignment reason / manual step) can only
+       ride the PATCH — the accept/reject RPCs would drop it. */
+    if (!jEq(o.manual_log, old.manual_log)) return null;
+    /* accept RPC is guarded server-side for the OFFERED rider only: a
+       dispatcher throw/transfer of an offered order to a DIFFERENT
+       rider must go through the plain PATCH (status/assigned/offered/
+       rejected_ids/manual_log), never the accept RPC. */
+    if (old.status === 'offered' && o.status === 'accepted' && o.assigned_rider_id &&
+        o.assigned_rider_id === old.offered_rider_id) return 'accept';
+    /* plain rejection only: if the order was instantly re-offered or
+       thrown to another rider, PATCH carries rejected_ids/manual_log
+       with the new offer instead of the reject RPC dropping them. */
+    if (old.status === 'offered' && o.status === 'new' && !o.offered_rider_id && !o.assigned_rider_id &&
+        (o.rejected_ids || []).length > (old.rejected_ids || []).length) return 'reject';
     return null;
   }
   function orderPatch(o, old) {
@@ -1687,10 +2484,10 @@ Tayyar.load();
     if (o.status !== old.status) {
       patch.status = o.status;
       if (o.status === 'offered') { patch.offered_rider_id = uuidOf('rider', o.offered_rider_id); patch.offer_expires_at = iso(o.offer_expires_at); if (o.offered_at) patch.offered_at = iso(o.offered_at); }
-      if (o.status === 'accepted') { patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id); if (o.accepted_at) patch.accepted_at = iso(o.accepted_at); patch.offer_expires_at = null; }
+      if (o.status === 'accepted') { patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id); patch.offered_rider_id = null; if (o.accepted_at) patch.accepted_at = iso(o.accepted_at); patch.offer_expires_at = null; }
       if (o.status === 'picked' && o.picked_at) patch.picked_at = iso(o.picked_at);
       if (o.status === 'delivered' && o.delivered_at) patch.delivered_at = iso(o.delivered_at);
-      if (o.status === 'new') { patch.offered_rider_id = null; patch.offer_expires_at = null; }
+      if (o.status === 'new') { patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id); patch.offered_rider_id = null; patch.offer_expires_at = null; }
     }
     /* Stage stamps ride along whenever they changed, whatever the final
        status is (UX item 10): pickup now goes straight to on_the_way in
@@ -1701,9 +2498,22 @@ Tayyar.load();
     if ((o.accepted_at || null) !== (old.accepted_at || null)) patch.accepted_at = iso(o.accepted_at);
     if ((o.picked_at || null) !== (old.picked_at || null)) patch.picked_at = iso(o.picked_at);
     if ((o.delivered_at || null) !== (old.delivered_at || null)) patch.delivered_at = iso(o.delivered_at);
-    if (o.assigned_rider_id !== old.assigned_rider_id && o.status !== 'accepted') patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id);
-    if (o.offered_rider_id !== old.offered_rider_id && o.status !== 'offered') patch.offered_rider_id = uuidOf('rider', o.offered_rider_id);
+    if (o.assigned_rider_id !== old.assigned_rider_id) patch.assigned_rider_id = uuidOf('rider', o.assigned_rider_id);
+    if (o.offered_rider_id !== old.offered_rider_id) patch.offered_rider_id = uuidOf('rider', o.offered_rider_id);
+    if (o.status === 'offered' && o.offer_expires_at !== old.offer_expires_at) patch.offer_expires_at = iso(o.offer_expires_at);
+    if ((o.offered_at || null) !== (old.offered_at || null)) patch.offered_at = iso(o.offered_at);
     if (o.fee_manual !== old.fee_manual) patch.fee_manual = o.fee_manual;
+    /* money/identity fields ride along when they change — a corrected
+       total/cash/zone/name/cancel reason or the delivery pin must not
+       stay trapped on one device. */
+    if (Number(o.total || 0) !== Number(old.total || 0)) patch.total = Number(o.total || 0);
+    if (!!o.is_cash !== !!old.is_cash) patch.is_cash = !!o.is_cash;
+    if (Number(o.cash_to_collect || 0) !== Number(old.cash_to_collect || 0)) patch.cash_to_collect = Number(o.cash_to_collect || 0);
+    if ((o.zone_name || null) !== (old.zone_name || null)) patch.zone_name = o.zone_name || null;
+    if ((o.customer_name || '') !== (old.customer_name || '')) patch.customer_name = o.customer_name || '';
+    if ((o.cancel_reason || '') !== (old.cancel_reason || '')) patch.cancel_reason = o.cancel_reason || '';
+    if ((o.delivered_lat != null ? o.delivered_lat : null) !== (old.delivered_lat != null ? old.delivered_lat : null)) patch.delivered_lat = o.delivered_lat;
+    if ((o.delivered_lng != null ? o.delivered_lng : null) !== (old.delivered_lng != null ? old.delivered_lng : null)) patch.delivered_lng = o.delivered_lng;
     if (o.cash_collected !== old.cash_collected) patch.cash_collected = o.cash_collected;
     /* gap fix #9: address / phone / notes edits on a live order must be
        pushable — previously orderPatch didn't carry them at all, so a
@@ -1723,7 +2533,7 @@ Tayyar.load();
     if (!jEq(o.manual_log, old.manual_log)) patch.manual_log = o.manual_log || [];
     var rejUuids = (o.rejected_ids || []).map(function (x) { return uuidOf('rider', x); }).filter(Boolean);
     var rejOld = (old.rejected_ids || []).map(function (x) { return uuidOf('rider', x); }).filter(Boolean);
-    if (!jEq(rejUuids.slice().sort(), rejOld.slice().sort()) && o.status !== 'new') patch.rejected_ids = rejUuids;
+    if (!jEq(rejUuids.slice().sort(), rejOld.slice().sort())) patch.rejected_ids = rejUuids;
     return Object.keys(patch).length ? patch : null;
   }
   /* SOS serialization (gap fix #6): state holds a per-rider MAP keyed
@@ -1898,7 +2708,12 @@ Tayyar.load();
          another dispatcher already stepped the order, the PATCH
          matches zero rows and the job FAILS (toast + baseline not
          advanced) instead of silently double-stepping it. */
-      if (!jEq(o.manual_log, old.manual_log)) {
+      /* trail/tracking/arrival entries are evidence stamps, not manual
+         steps — they must not trip the two-dispatcher guard. */
+      var addedLog = (o.manual_log || []).slice((old.manual_log || []).length);
+      var manualStep = addedLog.some(function (e) { return e && e.step; }) ||
+        ((o.manual_log || []).length < (old.manual_log || []).length);
+      if (!jEq(o.manual_log, old.manual_log) && manualStep) {
         var guardStatus = old.status;
         job(function () {
           return api('PATCH', 'riders_app_orders?id=eq.' + ouuid + '&status=eq.' + encodeURIComponent(guardStatus), opatch, 'return=representation')
@@ -1922,7 +2737,7 @@ Tayyar.load();
        day-close window keys could never reach the DB. */
     var SET_SPECS = [
       ['fleet_control', 'bool'], ['intake_paused', 'bool'],
-      ['latest_version', 'str'], ['update_mandatory', 'bool'], ['update_notes', 'str'],
+      ['latest_version', 'str'], ['apk_url', 'str'], ['update_mandatory', 'bool'], ['update_notes', 'str'],
       ['manager_latest_version', 'str'], ['manager_min_version', 'str'], ['manager_lock', 'bool'],
       ['branch_fence_m', 'int'], ['customer_fence_m', 'int'], ['target_minutes', 'int'], ['cooling_minutes', 'int'],
       ['offer_timeout_sec', 'int', 'offer_timeout_seconds'],
@@ -1940,13 +2755,17 @@ Tayyar.load();
       var base = lastPushed.settings ? lastPushed.settings[k] : undefined;
       if (setSer(cur, type) === setSer(base, type)) return;
       var val = setSer(cur, type);
-      job(function () { return api('PATCH', 'riders_app_settings?key=eq.' + dbKey, { value: val }); },
+      /* upsert, not PATCH: a settings key with no row yet (e.g. the
+         first apk_url publish) PATCHes zero rows and silently never
+         lands. key is the table PRIMARY KEY (stage4 schema), so
+         on_conflict=key merge-duplicates is a safe upsert. */
+      job(function () { return api('POST', 'riders_app_settings?on_conflict=key', { key: dbKey, value: val }, 'resolution=merge-duplicates'); },
         function () { lastPushed.settings[k] = clone(cur); }, 'حفظ إعداد');
     });
     var sosNow = sosPushKey(state.sos), sosPrev = sosBaseKey(lastPushed.sos);
     if (sosNow !== sosPrev) {
       var sosSnap = state.sos ? clone(state.sos) : null;
-      job(function () { return api('PATCH', 'riders_app_settings?key=eq.sos', { value: sosNow }); },
+      job(function () { return api('POST', 'riders_app_settings?on_conflict=key', { key: 'sos', value: sosNow }, 'resolution=merge-duplicates'); },
         function () { lastPushed.sos = sosSnap; }, 'حفظ نداء استغاثة');
     }
     /* opening debts (item 10): persisted as ONE settings value keyed by
@@ -1955,7 +2774,7 @@ Tayyar.load();
     var debtsNow = debtsPushValue(state.openingDebts), debtsPrev = debtsPushValue(lastPushed.openingDebts);
     if (debtsNow !== debtsPrev) {
       var debtsSnap = state.openingDebts ? clone(state.openingDebts) : [];
-      job(function () { return api('PATCH', 'riders_app_settings?key=eq.opening_debts', { value: debtsNow }); },
+      job(function () { return api('POST', 'riders_app_settings?on_conflict=key', { key: 'opening_debts', value: debtsNow }, 'resolution=merge-duplicates'); },
         function () { lastPushed.openingDebts = debtsSnap; }, 'حفظ ديون افتتاحية');
     }
     (state.archive || []).forEach(function (a) {
@@ -2123,7 +2942,7 @@ Tayyar.load();
     newBase.orders.forEach(function (bo, i) { if (keepBaseO[bo.id]) newBase.orders[i] = clone(keepBaseO[bo.id]); });
     /* settings + SOS + opening debts get the same protection while
        un-confirmed (key list mirrors the push SET_SPECS local keys) */
-    ['fleet_control', 'intake_paused', 'latest_version', 'update_mandatory', 'update_notes',
+    ['fleet_control', 'intake_paused', 'latest_version', 'apk_url', 'update_mandatory', 'update_notes',
      'manager_latest_version', 'manager_min_version', 'manager_lock',
      'branch_fence_m', 'customer_fence_m', 'target_minutes', 'cooling_minutes', 'offer_timeout_sec',
      'fleet_control_at', 'current_day_started_at', 'last_day_closed_at'].forEach(function (k) {
@@ -2221,7 +3040,21 @@ Tayyar.load();
          the last fetch — quiet periods stop clobbering inputs the
          dispatcher is mid-edit on (e.g. the per-order fee field). */
       var hash = JSON.stringify(data);
-      if (!firstLoad && hash === lastFetchHash) return;
+      if (!firstLoad && hash === lastFetchHash) {
+        /* identical rows, older heartbeats: feed death / grant expiry /
+           recovery from a stale mark are time-driven, so recompute
+           from heartbeat age and emit only when something flipped. */
+        var st = Tayyar.state.settings || (Tayyar.state.settings = {});
+        var flipped = recomputeFeedHealth(st);
+        if (st.backend_down || st.stale) {
+          delete st.backend_down; delete st.stale; delete st.stale_since; flipped = true;
+        }
+        if (flipped) {
+          origSave();
+          if (st.fleet_control_expired) requestPush();
+        }
+        return;
+      }
       lastFetchHash = hash;
       /* merge AROUND un-confirmed local changes: a poll can never erase
          a change whose push hasn't landed (mergeProtect also advances
@@ -2237,6 +3070,18 @@ Tayyar.load();
       if (firstLoad) { firstLoad = false; console.log('[Tayyar] LIVE mode connected'); }
     }).catch(function (e) {
       console.warn('[Tayyar] backend refresh failed', e.message);
+      if (!firstLoad && hydrated) {
+        /* fetch failed AFTER a success: keep showing the last state
+           (never break the board) but mark it stale/down instead of
+           silently presenting old data as live. Cleared by the next
+           successful build / hash-equal poll. */
+        var st2 = Tayyar.state.settings || (Tayyar.state.settings = {});
+        if (!st2.backend_down || !st2.stale) {
+          st2.backend_down = true; st2.stale = true;
+          st2.stale_since = st2.stale_since || Date.now();
+          origSave();
+        }
+      }
       if (firstLoad) {
         firstLoad = false; window.TAYYAR_LIVE = false;
         Tayyar.reset();
@@ -2433,6 +3278,10 @@ const pad2 = n => String(n).padStart(2, '0');
    over the OPEN day — since the last manual close (engine
    dayStartMs()), NOT calendar midnight. */
 const dayStart = () => dayStartMs();
+/* ONE intake gate (demo-data.js orderAllowed): manager tallies/lists
+   see exactly what the dispatcher sees — TMP delivery + the four
+   Deyafa delivery channels; main/pickup/tryorder never count. */
+const allowedOrders = state => (state.orders || []).filter(orderAllowed);
 function elapsed(ts) {
   if (!ts) return '—';
   let s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -2444,11 +3293,11 @@ function timeAgo(ts) { if (!ts) return ''; const m = Math.max(0, Math.round((Dat
 function fmtDur(ms) { if (ms == null) return '—'; const m = Math.max(0, Math.round(ms / 60000)); return m < 60 ? arNum(m) + ' د' : arNum(Math.floor(m / 60)) + ' س ' + arNum(pad2(m % 60)) + ' د'; }
 function durationsOf(o) { const end = o.delivered_at || Date.now(); return { wait: (o.picked_at || end) - o.created_at, road: o.picked_at ? end - o.picked_at : null, total: end - o.created_at }; }
 const isLate = (o, state) => o.status !== 'cancelled' && (o.delivered_at || Date.now()) - o.created_at > state.settings.target_minutes * 60000;
-function avgTotalToday(state, riderId) { const ds = dayStart(); const list = state.orders.filter(o => o.status === 'delivered' && (o.delivered_at || 0) >= ds && (!riderId || o.assigned_rider_id === riderId)); return list.length ? list.reduce((s, o) => s + (o.delivered_at - o.created_at), 0) / list.length : null; }
+function avgTotalToday(state, riderId) { const ds = dayStart(); const list = allowedOrders(state).filter(o => o.status === 'delivered' && (o.delivered_at || 0) >= ds && (!riderId || o.assigned_rider_id === riderId)); return list.length ? list.reduce((s, o) => s + (o.delivered_at - o.created_at), 0) / list.length : null; }
 
 /* rider presence status — one shared language with the dispatcher board */
 function riderStatusInfo(r, state) {
-  const cur = state.orders.find(o => o.assigned_rider_id === r.id && ACTIVE_STATUSES.includes(o.status)) || null;
+  const cur = allowedOrders(state).find(o => o.assigned_rider_id === r.id && ACTIVE_STATUSES.includes(o.status)) || null;
   if (cur) return { label: 'في أوردر', color: STATUS[cur.status].color, cur };
   if (!r.on_shift) return { label: 'بره الشيفت', color: '#616161', cur: null };
   if (!r.is_active) return { label: 'أوفلاين', color: '#757575', cur: null };
@@ -2471,9 +3320,9 @@ function riderTally(r, state) {
   const st = Tayyar.settlement(r.id);
   const ds = dayStart();
   return {
-    outNow: state.orders.filter(o => o.assigned_rider_id === r.id && ACTIVE_STATUSES.includes(o.status)).length,
+    outNow: allowedOrders(state).filter(o => o.assigned_rider_id === r.id && ACTIVE_STATUSES.includes(o.status)).length,
     delivered: st.delivered,
-    totalToday: state.orders.filter(o => o.assigned_rider_id === r.id && o.created_at >= ds && o.status !== 'cancelled').length,
+    totalToday: allowedOrders(state).filter(o => o.assigned_rider_id === r.id && o.created_at >= ds && o.status !== 'cancelled').length,
     fees: st.fees,
     cash: Tayyar.cashHeld(r.id),
     avg: avgTotalToday(state, r.id),
@@ -2515,12 +3364,12 @@ function render(state) {
   const lockEl = document.getElementById('mgrLock');
   if (lockEl) lockEl.style.display = state.settings.manager_lock ? '' : 'none';
   const ds = dayStart();
-  const ordersToday = state.orders.filter(o => o.created_at >= ds);
-  const inFlight = state.orders.filter(o => ACTIVE_STATUSES.includes(o.status)).length;
-  const deliveredToday = state.orders.filter(o => o.status === 'delivered' && (o.delivered_at || 0) >= ds).length;
+  const ordersToday = allowedOrders(state).filter(o => o.created_at >= ds);
+  const inFlight = allowedOrders(state).filter(o => ACTIVE_STATUSES.includes(o.status)).length;
+  const deliveredToday = allowedOrders(state).filter(o => o.status === 'delivered' && (o.delivered_at || 0) >= ds).length;
   const present = state.riders.filter(r => r.is_active && r.on_shift);
   const online = present.filter(r => r.is_online);
-  const outNow = present.filter(r => state.orders.some(o => o.assigned_rider_id === r.id && o.status === 'on_the_way')).length;
+  const outNow = present.filter(r => allowedOrders(state).some(o => o.assigned_rider_id === r.id && o.status === 'on_the_way')).length;
   const atBranch = present.filter(r => { const i = riderStatusInfo(r, state); return i.label === 'في الفرع — جاهز'; }).length;
   document.getElementById('kpis').innerHTML = `
     <div class="kpi"><div class="v" style="color:var(--offered)">${arNum(inFlight)}</div><div class="k">جارية دلوقتي</div></div>
@@ -2550,7 +3399,7 @@ function render(state) {
   document.getElementById('panelAdminOff').style.display = (!fleetOn && mgrTab === 'admin') ? '' : 'none';
   const __keepSel = {}; let __selFocused = false;
   if (fleetOn) {
-    const pending = state.orders.filter(o => ['new', 'offered', 'accepted'].includes(o.status));
+    const pending = allowedOrders(state).filter(o => ['new', 'offered', 'accepted'].includes(o.status));
     const riderOptions = state.riders.filter(r => r.is_active)
       .map(r => `<option value="${r.id}">${esc(r.name)}${r.is_online ? ' 🟢' : ' ⚪'}</option>`).join('');
     document.querySelectorAll('#ctrlList select, #liveOrders select').forEach(sel => { __keepSel[sel.id] = sel.value; });
@@ -2580,7 +3429,7 @@ function render(state) {
   }
 
   // live orders — three stage durations per order, ticking, late flag
-  const live = state.orders.filter(o => ACTIVE_STATUSES.includes(o.status)).sort((a, b) => a.created_at - b.created_at);
+  const live = allowedOrders(state).filter(o => ACTIVE_STATUSES.includes(o.status)).sort((a, b) => a.created_at - b.created_at);
   if (!__selFocused) document.getElementById('liveOrders').innerHTML = live.length ? live.map(o => {
     const d = durationsOf(o);
     const rider = o.assigned_rider_id ? Tayyar.riderById(o.assigned_rider_id) : (o.offered_rider_id ? Tayyar.riderById(o.offered_rider_id) : null);
@@ -2629,9 +3478,9 @@ function render(state) {
     .sort((a, b) => b.t.delivered - a.t.delivered || b.t.fees - a.t.fees);
   const T = ranked.reduce((a, x) => ({ delivered: a.delivered + x.t.delivered, outNow: a.outNow + x.t.outNow, totalToday: a.totalToday + x.t.totalToday, fees: a.fees + x.t.fees, cash: a.cash + x.t.cash }), { delivered: 0, outNow: 0, totalToday: 0, fees: 0, cash: 0 });
   document.getElementById('ranking').innerHTML =
-    `<tr><th>#</th><th>الاسم</th><th>الحالة الآن</th><th>اتسلم اليوم</th><th>جارية دلوقتي</th><th>إجمالي اليوم</th><th>أجره المستحق</th><th>متوسط زمن التوصيل</th><th>الكاش اللي معاه</th><th>مدة الاتصال</th><th>نقاطي</th></tr>` +
-    ranked.map((x, i) => `<tr><td>${arNum(i + 1)}</td><td><b class="stmt-link" title="كشف إنتاجية اليوم" onclick="openStatement('${x.r.id}')">${esc(x.r.name)}${topScorer && topScorer.id === x.r.id ? ' 👑' : ''}</b><br><span style="color:#999; font-size:13px">📱 ${esc(x.r.app_version || '1.0')}${verCmp(x.r.app_version || '1.0', state.settings.latest_version || '1.0') < 0 ? ' · <b style="color:#FF8A80">قديم</b>' : ''}</span></td><td><span class="chip" style="background:${x.info.color}">${x.info.label}</span></td><td>${arNum(x.t.delivered)}</td><td>${arNum(x.t.outNow)}</td><td>${arNum(x.t.totalToday)}</td><td>${money(x.t.fees)}</td><td>${fmtDur(x.t.avg)}</td><td>${money(x.t.cash)}</td><td><span ${x.r.on_shift && (x.r.shift_started_at || x.r.online_since) ? `data-tick="dur" data-ts="${x.r.shift_started_at || x.r.online_since}"` : ''}>${fmtDur(x.t.onlineDur)}</span></td><td><b style="color:var(--yellow)">${arNum(x.t.score)}</b></td></tr>`).join('') +
-    `<tr style="background:var(--kpi-b); font-weight:900"><td></td><td>الإجمالي</td><td>—</td><td>${arNum(T.delivered)}</td><td>${arNum(T.outNow)}</td><td>${arNum(T.totalToday)}</td><td>${money(T.fees)}</td><td>${fmtDur(avgTotalToday(state))}</td><td>${money(T.cash)}</td><td>—</td><td>—</td></tr>`;
+    `<tr><th>#</th><th>الاسم</th><th>الحالة الآن</th><th>اتسلم اليوم</th><th>جارية دلوقتي</th><th>إجمالي اليوم</th><th>متوسط زمن التوصيل</th><th>الكاش اللي معاه</th><th>مدة الاتصال</th><th>نقاطي</th></tr>` +
+    ranked.map((x, i) => `<tr><td>${arNum(i + 1)}</td><td><b class="stmt-link" title="كشف إنتاجية اليوم" onclick="openStatement('${x.r.id}')">${esc(x.r.name)}${topScorer && topScorer.id === x.r.id ? ' 👑' : ''}</b><br><span style="color:#999; font-size:13px">📱 ${esc(x.r.app_version || '1.0')}${verCmp(x.r.app_version || '1.0', state.settings.latest_version || '1.0') < 0 ? ' · <b style="color:#FF8A80">قديم</b>' : ''}</span></td><td><span class="chip" style="background:${x.info.color}">${x.info.label}</span></td><td>${arNum(x.t.delivered)}</td><td>${arNum(x.t.outNow)}</td><td>${arNum(x.t.totalToday)}</td><td>${fmtDur(x.t.avg)}</td><td>${money(x.t.cash)}</td><td><span ${x.r.on_shift && (x.r.shift_started_at || x.r.online_since) ? `data-tick="dur" data-ts="${x.r.shift_started_at || x.r.online_since}"` : ''}>${fmtDur(x.t.onlineDur)}</span></td><td><b style="color:var(--yellow)">${arNum(x.t.score)}</b></td></tr>`).join('') +
+    `<tr style="background:var(--kpi-b); font-weight:900"><td></td><td>الإجمالي</td><td>—</td><td>${arNum(T.delivered)}</td><td>${arNum(T.outNow)}</td><td>${arNum(T.totalToday)}</td><td>${fmtDur(avgTotalToday(state))}</td><td>${money(T.cash)}</td><td>—</td><td>—</td></tr>`;
 
   syncMarkers(state);
 }
@@ -2711,7 +3560,7 @@ function mgrResetPin(riderId) {
    the sync toast and the next poll converges the board. */
 function mgrAssign(orderId, riderId) {
   if (!riderId) { mgrToast('⚠️ اختار مندوب الأول'); return; }
-  Tayyar.assignManual(orderId, riderId);
+  Tayyar.assignManual(orderId, riderId, { mode: 'manual', by: 'fleet-manager' });
   if (window.TAYYAR_LIVE && window.TayyarLive && typeof TayyarLive.assignOrderManager === 'function') {
     TayyarLive.assignOrderManager(orderId, riderId).catch(function () {});
   }
@@ -2819,14 +3668,14 @@ function statementData(state, riderId) {
   if (!r) return null;
   const ds = dayStart();
   const t = riderTally(r, state);
-  const mine = state.orders
+  const mine = allowedOrders(state)
     .filter(o => o.assigned_rider_id === riderId && o.created_at >= ds && o.status !== 'cancelled')
     .sort((a, b) => a.created_at - b.created_at);
   /* Orders cancelled WHILE assigned to him today. The cancel paths keep
      assigned_rider_id (demo cancelOrder clears only offered_rider_id;
      the feed mirror-cancel PATCHes status alone and only ever touches
      never-accepted orders) — so this filter is the true set. */
-  const cancelledMine = state.orders
+  const cancelledMine = allowedOrders(state)
     .filter(o => o.assigned_rider_id === riderId && o.created_at >= ds && o.status === 'cancelled')
     .sort((a, b) => a.created_at - b.created_at);
   /* Offers he didn't take today (rejected by him + expired on him).
@@ -2841,7 +3690,7 @@ function statementData(state, riderId) {
   if (Array.isArray(state.orderEvents)) {
     notTakenCount = state.orderEvents.filter(e => e.type === 'rejected' && e.rider_id === riderId && e.at >= ds).length;
   } else {
-    notTakenCount = state.orders.filter(o => o.created_at >= ds && (o.rejected_ids || []).includes(riderId)).length;
+    notTakenCount = allowedOrders(state).filter(o => o.created_at >= ds && (o.rejected_ids || []).includes(riderId)).length;
   }
   const lateCount = mine.filter(o => o.status === 'delivered' && (o.delivered_at - o.created_at) > state.settings.target_minutes * 60000).length;
   const ranked = [...state.riders].filter(x => x.is_active)
@@ -2864,7 +3713,7 @@ function stmtOrderLine(o, state) {
   const pay = payLabel(o);
   const when = o.status === 'delivered' ? 'اتسلم ' + fmtClock(o.delivered_at) : STATUS[o.status].ar;
   const late = o.status === 'delivered' && (o.delivered_at - o.created_at) > state.settings.target_minutes * 60000;
-  return orderDisplayCode(o) + ' · ' + (o.zone_name || '—') + ' · الإجمالي ' + money(o.total) + ' · الأجر ' + money(o.fee_manual || 0) + (pay ? ' · ' + pay : '') + ' · ' + when + (late ? ' 🔴 متأخر' : '') + (orderShortage(o) > 0 ? ' · ⚠ ناقص ' + money(orderShortage(o)) + ' عند التسليم' : '');
+  return orderDisplayCode(o) + ' · ' + (o.zone_name || '—') + ' · الإجمالي ' + money(o.total) + (pay ? ' · ' + pay : '') + ' · ' + when + (late ? ' 🔴 متأخر' : '') + (orderShortage(o) > 0 ? ' · ⚠ ناقص ' + money(orderShortage(o)) + ' عند التسليم' : '');
 }
 function statementText(d, state) {
   const t = d.t;
@@ -2876,7 +3725,7 @@ function statementText(d, state) {
     '———————',
     '✅ اتسلم النهاردة: ' + arNum(t.delivered) + ' أوردر',
     '📦 إجمالي أوردرات اليوم: ' + arNum(t.totalToday),
-    '💰 أجرك المستحق: ' + money(t.fees),
+    '💰 الأجر لسه ما اتحددش',
     '💵 كاش معاك: ' + money(t.cash),
     ...(d.shortage > 0 ? ['⚠ نواقص كاش عند التسليم: ' + money(d.shortage) + ' (هتتخصم/تتحاسب في التسوية)'] : []),
     '⏱ متوسط زمن التوصيل: ' + fmtDur(t.avg),
@@ -2917,7 +3766,7 @@ function openStatement(riderId) {
       ${payChip(o)}
       ${isLate(o, state) ? '<span class="chip" style="background:#E53935">🔴 متأخر</span>' : ''}
       <br>📍 ${esc(o.zone_name || o.address_text || '—')}
-      <br>الإجمالي: <b>${money(o.total)}</b> · الأجر: <b>${money(o.fee_manual || 0)}</b>
+      <br>الإجمالي: <b>${money(o.total)}</b>
       <br><span class="times">✔ قبول: ${fmtClock(o.accepted_at)} · 📦 استلام: ${fmtClock(o.picked_at)} · ✅ تسليم: ${fmtClock(o.delivered_at)}${o.delivered_at ? ' · ⏱ الكلي: ' + fmtDur(o.delivered_at - o.created_at) : ''}</span>
     </div>`).join('') : '<div class="empty">لا توجد أوردرات مسندة للمندوب ده النهاردة</div>';
   const cancelledItems = d.cancelledMine.length ? d.cancelledMine.map(o => `
@@ -2935,7 +3784,7 @@ function openStatement(riderId) {
     <div class="stmt-grid">
       <div class="stmt-stat"><div class="v">${arNum(t.delivered)}</div><div class="k">✅ اتسلم النهاردة</div></div>
       <div class="stmt-stat"><div class="v">${arNum(t.totalToday)}</div><div class="k">📦 إجمالي أوردرات اليوم</div></div>
-      <div class="stmt-stat"><div class="v">${money(t.fees)}</div><div class="k">💰 أجره المستحق</div></div>
+      <div class="stmt-stat"><div class="v">—</div><div class="k">💰 الأجر لسه ما اتحددش</div></div>
       <div class="stmt-stat"><div class="v">${money(t.cash)}</div><div class="k">💵 كاش معاه</div></div>
       ${d.shortage > 0 ? `<div class="stmt-stat"><div class="v" style="color:#FF8A80">${money(d.shortage)}</div><div class="k">⚠ نواقص كاش عند التسليم</div></div>` : ''}
       <div class="stmt-stat"><div class="v">${fmtDur(t.avg)}</div><div class="k">⏱ متوسط زمن التوصيل</div></div>
@@ -3780,9 +4629,16 @@ setInterval(() => { renderGuarded(Tayyar.state); tickClocks(); }, 1000);
       } catch (e) { /* liveness is decoration — never break the board */ }
     }
 
+
+    /* THE one intake gate (demo-data.js orderAllowed, dispatcher
+       policy): alerts must stay silent for main-branch / pickup /
+       tryorder / blocked-channel orders — no private copy here. */
+    function allowedOrder(o) {
+      return typeof orderAllowed === 'function' ? orderAllowed(o) : false;
+    }
     function watch(state) {
       if (!state || !state.settings) return;
-      var st = state;
+      var st = Object.assign({}, state, { orders: (state.orders || []).filter(allowedOrder) });
       var m = mode(st);
       var settled = st.settings.feed_state !== 'LOADING';
 
